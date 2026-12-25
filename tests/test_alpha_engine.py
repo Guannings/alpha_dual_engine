@@ -169,6 +169,238 @@ def test_full_pipeline_synthetic(synthetic_dm, aligned):
 
 
 # ---------------------------------------------------------------------------
+# Backtest correctness: calendar, timing, causality
+# ---------------------------------------------------------------------------
+
+def _build_dm(prices: pd.DataFrame, vix: pd.Series):
+    """A DataManager around caller-supplied prices (same steps as the fixture)."""
+    dm = ae.DataManager(start_date=str(prices.index[0].date()), config=ae.StrategyConfig())
+    dm.prices = prices
+    dm.returns = prices.pct_change().dropna()
+    dm.vix = vix
+    dm._calculate_indicators()
+    dm.engineer_features()
+    return dm
+
+
+def _run_pipeline(dm, config=None, optimizer=None):
+    """Classifier + optimizer + backtest, exactly as the app chains them."""
+    config = config or ae.StrategyConfig()
+    aligned = dm.get_aligned_data()
+    (prices, returns, features, vix, sma_200, above_sma, raw_mom, rel_strength,
+     vols, info_ratio, mom_score, golden_cross, log_ret_30d, rsi_14) = aligned
+    classifier = ae.AdaptiveRegimeClassifier(config)
+    ml_probs = classifier.walk_forward_train(features, returns["SPY"])
+    if optimizer is None:
+        optimizer = ae.AlphaDominatorOptimizer(dm.all_tickers, dm.get_asset_categories(), config)
+    engine = ae.BacktestEngine(config)
+    results = engine.run(prices, returns, features, ml_probs, sma_200, above_sma,
+                         raw_mom, rel_strength, vols, info_ratio, mom_score,
+                         golden_cross, log_ret_30d, rsi_14, classifier, optimizer)
+    return aligned, ml_probs, engine, results
+
+
+@pytest.fixture(scope="module")
+def pipeline(synthetic_dm):
+    return _run_pipeline(synthetic_dm)
+
+
+def _calendar_frame():
+    """Raw download shape: crypto closes every calendar day, ETFs on weekdays only."""
+    days = pd.date_range("2021-01-01", "2021-12-31", freq="D")
+    weekdays = days[days.dayofweek < 5]
+    rng = np.random.default_rng(3)
+    crypto = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.03, len(days)))), index=days)
+    spy = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(weekdays)))), index=weekdays)
+    return days, weekdays, crypto, spy
+
+
+def test_trading_calendar_keeps_only_benchmark_days():
+    days, weekdays, crypto, spy = _calendar_frame()
+    raw = pd.DataFrame({"BTC-USD": crypto, "SPY": spy})  # SPY is NaN at weekends
+    out = ae.DataManager._to_trading_calendar(raw, "SPY")
+
+    assert out.index.equals(weekdays)
+    assert not out.isna().any().any()
+    # The weekend move is not lost: it sits in Monday's close-to-close return.
+    monday = weekdays[weekdays.dayofweek == 0][1]
+    friday = weekdays[weekdays.get_loc(monday) - 1]
+    assert out["BTC-USD"].pct_change().loc[monday] == pytest.approx(
+        crypto.loc[monday] / crypto.loc[friday] - 1)
+
+
+def test_load_data_puts_every_asset_on_one_calendar(monkeypatch):
+    """Windows and sqrt(252) assume trading days; with crypto in the download
+    the raw index is calendar days (365 rows a year)."""
+    days, weekdays, crypto, spy = _calendar_frame()
+    dm = ae.DataManager(start_date="2021-01-01", end_date="2021-12-31", config=ae.StrategyConfig())
+    rng = np.random.default_rng(5)
+    close = {}
+    for t in dm.all_tickers + [dm.BENCHMARK_TICKER, dm.VIX_TICKER]:
+        if t in dm.CRYPTO:
+            close[t] = crypto * rng.uniform(0.5, 2.0)
+        else:
+            close[t] = (spy * rng.uniform(0.5, 2.0)).reindex(days)
+    raw = pd.concat({"Close": pd.DataFrame(close)}, axis=1)
+    monkeypatch.setattr(ae.yf, "download", lambda *a, **k: raw.copy())
+
+    dm.load_data(max_retries=1)
+
+    assert dm.prices.index.equals(weekdays)
+    assert len(dm.prices) < 270  # one year of trading days, not 365 rows
+
+
+def test_load_data_rejects_a_ticker_that_came_back_empty(monkeypatch):
+    days, weekdays, crypto, spy = _calendar_frame()
+    dm = ae.DataManager(start_date="2021-01-01", end_date="2021-12-31", config=ae.StrategyConfig())
+    close = {t: (crypto if t in dm.CRYPTO else spy.reindex(days))
+             for t in dm.all_tickers + [dm.BENCHMARK_TICKER, dm.VIX_TICKER]}
+    close["TAN"] = pd.Series(np.nan, index=days)  # what a failed download looks like
+    raw = pd.concat({"Close": pd.DataFrame(close)}, axis=1)
+    monkeypatch.setattr(ae.yf, "download", lambda *a, **k: raw.copy())
+    monkeypatch.setattr(ae.time, "sleep", lambda s: None)
+
+    with pytest.raises(RuntimeError):
+        dm.load_data(max_retries=1)
+
+
+def test_returns_are_earned_on_the_previous_close_holdings(synthetic_dm, pipeline):
+    """No same-day look-ahead: day t's P&L comes from the weights held at the
+    close of t-1, and a trade made at the close of t costs money at t and
+    first earns on t+1."""
+    aligned, _, engine, results = pipeline
+    returns = aligned[1]
+    assets = synthetic_dm.all_tickers
+    holdings = np.array(engine.holdings_history)
+    value = results["Portfolio"].to_numpy()
+    cost_on = dict(zip([w["date"] for w in engine.weights_history], engine.transaction_costs))
+
+    assert len(holdings) == len(results)
+    assert len(cost_on) >= 3  # the run really did rebalance
+    for k in range(1, len(results)):
+        date = results.index[k]
+        r = np.nan_to_num(returns.loc[date, assets].to_numpy(dtype=float), nan=0.0)
+        expected = value[k - 1] * (1 + holdings[k - 1] @ r) - cost_on.get(date, 0.0)
+        assert value[k] == pytest.approx(expected, rel=1e-9), f"accounting breaks on {date.date()}"
+
+    # Day one: nothing is held yet, so the only change is the first trade's cost.
+    first = results.index[0]
+    assert value[0] == pytest.approx(engine.initial_capital - cost_on[first])
+    assert results["Benchmark"].iloc[0] == pytest.approx(engine.initial_capital)
+
+
+def test_holdings_drift_between_rebalances(synthetic_dm, pipeline):
+    aligned, _, engine, results = pipeline
+    holdings = np.array(engine.holdings_history)
+    np.testing.assert_allclose(holdings.sum(axis=1), 1.0, atol=1e-9)
+    trade_days = {w["date"] for w in engine.weights_history}
+    quiet = [k for k in range(1, len(results)) if results.index[k] not in trade_days]
+    moved = np.abs(holdings[quiet] - holdings[[k - 1 for k in quiet]]).sum(axis=1)
+    assert (moved > 0).mean() > 0.99  # weights are not silently reset to target every day
+    assert abs(engine.final_weights.sum() - 1.0) < 1e-9
+    assert abs(engine.final_holdings.sum() - 1.0) < 1e-9
+
+
+def test_past_results_do_not_depend_on_future_prices(synthetic_dm, pipeline):
+    """Rewrite every price after a rebalance date; nothing on or before that
+    date may change — probabilities, equity curve, regimes or holdings."""
+    _, probs_a, engine_a, res_a = pipeline
+    rebalance_dates = [w["date"] for w in engine_a.weights_history]
+    cut = rebalance_dates[len(rebalance_dates) // 2]
+
+    rng = np.random.default_rng(11)
+    prices_b, vix_b = synthetic_dm.prices.copy(), synthetic_dm.vix.copy()
+    after = prices_b.index > cut
+    shocks = rng.normal(0.0, 0.03, size=(int(after.sum()), prices_b.shape[1]))
+    prices_b.loc[after] = prices_b.loc[cut].to_numpy() * np.exp(np.cumsum(shocks, axis=0))
+    vix_b.loc[after] = 18 + 8 * np.abs(rng.standard_normal(int(after.sum())))
+    _, probs_b, engine_b, res_b = _run_pipeline(_build_dm(prices_b, vix_b))
+
+    n = int((res_a.index <= cut).sum())
+    assert n > 60 and len(res_a) - n > 60  # a real "before" and a real "after"
+    pd.testing.assert_series_equal(probs_a.loc[:cut], probs_b.loc[:cut])
+    pd.testing.assert_frame_equal(res_a.iloc[:n], res_b.iloc[:n])
+    np.testing.assert_allclose(np.array(engine_a.holdings_history)[:n],
+                               np.array(engine_b.holdings_history)[:n])
+    # ...and the future really was different, so the check above is not vacuous.
+    assert not np.allclose(res_a["Portfolio"].iloc[n:].to_numpy(),
+                           res_b["Portfolio"].iloc[n:].to_numpy())
+
+
+def test_walk_forward_training_is_purged(aligned):
+    """Labels look 21 days ahead, so the last 21 training days before a test
+    window are built from test-window returns and must not be trained on."""
+    (_, returns, features, *_rest) = aligned
+    clf_a = ae.AdaptiveRegimeClassifier(ae.StrategyConfig())
+    probs_a = clf_a.walk_forward_train(features, returns["SPY"])
+
+    assert len(clf_a.window_dates) >= 3  # need a later window that DOES see the change
+    window_start = clf_a.window_dates[1]
+    cut = features.index[features.index.get_loc(window_start) + 3]
+    crashed = returns["SPY"].copy()
+    crashed.loc[crashed.index > cut] = -0.01  # every later day falls: later labels flip to "down"
+    clf_b = ae.AdaptiveRegimeClassifier(ae.StrategyConfig())
+    probs_b = clf_b.walk_forward_train(features, crashed)
+
+    pd.testing.assert_series_equal(probs_a.loc[:cut], probs_b.loc[:cut])
+    assert not probs_a.equals(probs_b)  # later windows do see the change
+
+
+def test_classifier_scores_are_measured_not_hard_coded(aligned):
+    (_, returns, features, *_rest) = aligned
+    clf = ae.AdaptiveRegimeClassifier(ae.StrategyConfig())
+    clf.walk_forward_train(features, returns["SPY"])
+    assert len(clf.train_scores) == len(clf.test_scores) > 0
+    assert all(0.0 <= s <= 1.0 for s in clf.train_scores)
+    assert len({round(s, 6) for s in clf.train_scores}) > 1  # used to be 0.65 for every window
+
+
+class _FixedWeightOptimizer:
+    """Always proposes equal weights, so after the first trade every proposed
+    rebalance is tiny and the turnover gate turns it down."""
+
+    def __init__(self, assets):
+        self.assets = list(assets)
+        self.n_assets = len(self.assets)
+
+    def optimize(self, *args, **kwargs):
+        return np.full(self.n_assets, 1.0 / self.n_assets), True, "fixed", {"effective_n": self.n_assets}
+
+
+def test_turned_down_rebalances_do_not_delete_days(synthetic_dm):
+    """The turnover gate used to `continue`, dropping the whole day (its
+    return and its date) from the portfolio and the benchmark."""
+    config = ae.StrategyConfig(min_rebalance_threshold=0.5, lazy_drift_threshold=0.0)
+    aligned, ml_probs, engine, results = _run_pipeline(
+        synthetic_dm, config, optimizer=_FixedWeightOptimizer(synthetic_dm.all_tickers))
+    prices = aligned[0]
+
+    assert len(engine.transaction_costs) < 10          # the gate really was turning trades down
+    position = prices.index.get_indexer(results.index)
+    assert (np.diff(position) == 1).all()              # every trading day is on the curve
+    assert results.index[-1] == prices.index[-1]
+    valid = ml_probs.dropna().index.intersection(prices.index)
+    assert len(results) == len(valid) - 252            # nothing dropped after the lookback
+
+
+def test_metrics_annualise_from_dates_not_row_counts():
+    """A curve growing 10% a year must report 10% whatever the calendar. On a
+    365-rows-a-year index, dividing the row count by 252 reported about 6.8%."""
+    days = pd.date_range("2020-01-01", "2023-12-31", freq="D")
+    curve = 100_000 * (1.10 ** (1 / 365.25)) ** np.arange(len(days))
+    results = pd.DataFrame({"Portfolio": curve, "Benchmark": curve}, index=days)
+
+    metrics = ae.BacktestEngine._period_metrics(results, 0.0)
+    assert metrics["portfolio"]["cagr"] == pytest.approx(0.10, abs=1e-3)
+    years, per_year = ae.BacktestEngine._annualisation(days)
+    assert years == pytest.approx(4.0, abs=0.01)
+    assert per_year == pytest.approx(365.25, abs=0.5)
+
+    business = pd.bdate_range("2020-01-01", "2023-12-31")
+    assert ae.BacktestEngine._annualisation(business)[1] == pytest.approx(261, abs=1.5)
+
+
+# ---------------------------------------------------------------------------
 # Artifact round-trip
 # ---------------------------------------------------------------------------
 
@@ -190,3 +422,17 @@ def test_classifier_artifact_roundtrip(tmp_path, synthetic_dm, aligned, monkeypa
     # Schema drift must force a retrain, not a wrong-shape crash
     renamed = features.rename(columns={features.columns[0]: "different"})
     assert ae._load_classifier_artifact(renamed) is None
+
+
+def test_artifact_from_an_older_training_procedure_is_rejected(tmp_path, aligned, monkeypatch):
+    """Probabilities saved before the calendar/purge fixes must never be
+    reused silently — a fresh artifact without the current schema is refused."""
+    (_, _returns, features, *_rest) = aligned
+    path = tmp_path / "old.joblib"
+    monkeypatch.setattr(ae, "ARTIFACT_PATH", str(path))
+    classifier = ae.AdaptiveRegimeClassifier(ae.StrategyConfig())
+    classifier.feature_names = features.columns.tolist()
+    ae.joblib.dump({"generated": pd.Timestamp.utcnow().isoformat(), "classifier": classifier,
+                    "ml_probs": pd.Series(0.6, index=features.index)}, path)
+
+    assert ae._load_classifier_artifact(features) is None

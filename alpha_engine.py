@@ -105,7 +105,10 @@ class StrategyConfig:
     volatility_penalty: float = 30.0  # Low penalty — let momentum drive allocation
 
     # 2. Rebalancing with Fee Control
-    rebalance_period: int = 79       # Optimal period from 30-183d sweep: best Sharpe (0.99) + best drawdown (-34.3%)
+    # Trading days between scheduled rebalances. 79 was picked from a 30-183
+    # sweep run BEFORE the backtest corrections (calendar-day rows, same-day
+    # execution), so it is a legacy setting, not a validated optimum.
+    rebalance_period: int = 79
     min_rebalance_threshold: float = 0.12 # Fee Control: skip trade if turnover < 12%
 
     # --- Existing Parameters (preserved and tuned) ---
@@ -187,11 +190,19 @@ class DataManager:
                 else:
                     self.vix = prices['SPY'].pct_change().rolling(21).std() * np.sqrt(252) * 100
                 available = [t for t in full_asset_tickers if t in prices.columns]
+                # A ticker whose download failed comes back as an all-NaN column
+                # rather than an error (seen with "database is locked" on the
+                # yfinance tz cache). Left in, it empties `returns` below, so
+                # treat it as a failed attempt and let the retry fire.
+                empty = [t for t in available + [self.BENCHMARK_TICKER]
+                         if t in prices.columns and not prices[t].notna().any()]
+                if empty:
+                    raise RuntimeError(f"yfinance returned no data for {empty}")
                 self.all_tickers = available
                 # Keep SPY in prices for indicator calculation even if not tradeable
                 cols_to_keep = list(dict.fromkeys(available + [self.BENCHMARK_TICKER]))
                 cols_to_keep = [c for c in cols_to_keep if c in prices.columns]
-                prices = prices[cols_to_keep].ffill().bfill()
+                prices = self._to_trading_calendar(prices[cols_to_keep], self.BENCHMARK_TICKER)
                 # Drop rows only where ALL columns are NaN, preserving lookback data
                 self.prices = prices.dropna(how='all')
                 self.returns = self.prices.pct_change().dropna()
@@ -214,6 +225,24 @@ class DataManager:
                 # Backoff before retrying: immediate retries are useless
                 # against yfinance rate limiting (common on shared cloud IPs)
                 time.sleep(2 ** (attempt + 1))
+
+    @staticmethod
+    def _to_trading_calendar(prices: pd.DataFrame, benchmark: str) -> pd.DataFrame:
+        """Fill gaps, then keep only the days the benchmark actually traded.
+
+        Crypto prints a close every calendar day, so the raw download has about
+        252 rows a year until BTC-USD starts and 365 afterwards. Every window
+        in this file (the 200-day SMA, the 21-day label, the rebalance period)
+        and every sqrt(252) annualisation counts rows as trading days, so the
+        frame has to sit on one exchange calendar. Forward-filling first means
+        a weekend move in crypto lands in Monday's close-to-close return
+        instead of being dropped.
+        """
+        filled = prices.ffill().bfill()
+        if benchmark not in prices.columns:
+            return filled
+        trading_days = prices[benchmark].dropna().index
+        return filled.loc[filled.index.isin(trading_days)]
 
     def _calculate_indicators(self) -> None:
         self.sma_200 = self.prices.rolling(self.config.sma_lookback).mean()
@@ -328,6 +357,10 @@ class AdaptiveRegimeClassifier:
     Includes SHAP visualization and Model Health Dashboard.
     """
 
+    # Trading days ahead that the up/down label looks. Also the number of days
+    # purged between each training window and its test window.
+    LABEL_HORIZON = 21
+
     def __init__(self, config: StrategyConfig = None):
         self.config = config or StrategyConfig()
 
@@ -379,8 +412,13 @@ class AdaptiveRegimeClassifier:
         logger.info("Starting adaptive walk-forward training (CONSENSUS ENGINE)")
         self.feature_names = features.columns.tolist()
 
-        # Now we define target, so the rest of the code works
-        target = (returns.shift(-21).rolling(21).sum() > 0).astype(int).dropna()
+        # Label for day t: is the benchmark up over the NEXT `horizon` trading
+        # days (t+1 .. t+horizon)? The last `horizon` days have no outcome yet,
+        # so their label is NaN — they are predicted on but never trained or
+        # scored on. (Comparing the NaN to 0 used to label them all "down".)
+        horizon = self.LABEL_HORIZON
+        forward_return = returns.rolling(horizon).sum().shift(-horizon)
+        target = (forward_return > 0).astype(float).where(forward_return.notna())
 
         valid_idx = features.index.intersection(target.index)
         X, y = features.loc[valid_idx], target.loc[valid_idx]
@@ -390,14 +428,25 @@ class AdaptiveRegimeClassifier:
                             500)
 
         shap_values_list, shap_features_list = [], []
+        shap_rng = np.random.default_rng(42)
+
+        def consensus(model_a_probs, model_b_probs, trend_scores) -> np.ndarray:
+            # Predict 1 ONLY if Both Agree > Threshold AND Trend > 0
+            return ((np.asarray(model_a_probs) > 0.55) & (np.asarray(model_b_probs) > 0.50)
+                    & (np.asarray(trend_scores) > 0)).astype(int)
 
         while train_end_idx < len(dates) - 42:
-            train_dates = dates[:train_end_idx]
+            # Purge: the label of day t is built from returns up to t+horizon,
+            # so the last `horizon` days before the test window carry labels
+            # made of test-window returns. Leave them out of training.
+            train_dates = dates[:max(train_end_idx - horizon, 0)]
             test_dates = dates[train_end_idx:min(train_end_idx + 252, len(dates))]
             if len(test_dates) < 42:
                 break
 
             X_train, y_train = X.loc[train_dates], y.loc[train_dates]
+            labelled = y_train.notna()
+            X_train, y_train = X_train[labelled], y_train[labelled].astype(int)
             X_test, y_test = X.loc[test_dates], y.loc[test_dates]
 
             # Fit Both Models
@@ -407,27 +456,23 @@ class AdaptiveRegimeClassifier:
             # CONSENSUS LOGIC
             probs_a = self.model_alpha.predict_proba(X_test)[:, 1]
             probs_b = self.model_beta.predict_proba(X_test)[:, 1]
-            test_trends = X_test['trend_score']
+            test_preds = consensus(probs_a, probs_b, X_test['trend_score'])
 
-            # Predict 1 ONLY if Both Agree > Threshold AND Trend > 0
-            test_preds = []
-            for pa, pb, t in zip(probs_a, probs_b, test_trends):
-                if pa > 0.55 and pb > 0.50 and t > 0:
-                    test_preds.append(1)
-                else:
-                    test_preds.append(0)
-
-            test_score = np.mean(test_preds == y_test)
+            # Score only the test days whose outcome is already known
+            scored = y_test.notna().to_numpy()
+            y_scored = y_test.to_numpy()[scored]
+            test_score = float(np.mean(test_preds[scored] == y_scored)) if scored.any() else float('nan')
 
             # CALCULATE SNIPER SCORE (Precision)
-            buy_signals = [i for i, x in enumerate(test_preds) if x == 1]
-            if len(buy_signals) > 0:
-                wins = sum([1 for i in buy_signals if y_test.iloc[i] == 1])
-                sniper_score = wins / len(buy_signals)
-            else:
-                sniper_score = 1.0
+            buys = test_preds[scored] == 1
+            sniper_score = float(np.mean(y_scored[buys] == 1)) if buys.any() else 1.0
 
-            self.train_scores.append(0.65)
+            # In-sample accuracy of the same consensus rule (this used to be a
+            # hard-coded 0.65, which made the train-vs-test chart meaningless)
+            train_preds = consensus(self.model_alpha.predict_proba(X_train)[:, 1],
+                                    self.model_beta.predict_proba(X_train)[:, 1],
+                                    X_train['trend_score'])
+            self.train_scores.append(float(np.mean(train_preds == y_train.to_numpy())))
             self.test_scores.append(test_score)
             self.window_dates.append(test_dates[0])
             self.selected_rebalance_periods.append(63)
@@ -440,7 +485,7 @@ class AdaptiveRegimeClassifier:
             # SHAP Calculation
             try:
                 if len(X_test) > 10:
-                    sample_idx = np.random.choice(len(X_test), min(50, len(X_test)), replace=False)
+                    sample_idx = shap_rng.choice(len(X_test), min(50, len(X_test)), replace=False)
                     X_sample = X_test.iloc[sample_idx]
                     explainer = shap.TreeExplainer(self.model_alpha)
                     shap_vals = explainer.shap_values(X_sample)
@@ -1149,6 +1194,8 @@ class BacktestEngine:
         self.transaction_costs: List[float] = []
         self.rebalance_periods_used: List[int] = []
         self.final_weights: Optional[np.ndarray] = None
+        self.final_holdings: Optional[np.ndarray] = None
+        self.holdings_history: List[np.ndarray] = []
         self.final_ir: Optional[pd.Series] = None
         self.final_diagnostics: Optional[Dict] = None
 
@@ -1208,12 +1255,24 @@ class BacktestEngine:
             optimizer: 'AlphaDominatorOptimizer',
             lookback_days: int = 252
     ) -> pd.DataFrame:
-        """Execute backtest with strict quarterly rebalancing and turnover gate."""
-        logger.info("Starting backtest with quarterly rebalance schedule")
+        """Execute backtest with a fixed rebalance schedule and a turnover gate.
+
+        Timing, for every day t:
+          1. the portfolio earns day t's close-to-close return on the weights
+             it held at the close of t-1;
+          2. signals are then read at the close of t, and any trade is done at
+             that close (costs charged there) and first earns on t+1.
+        Between trades the holdings drift with prices; nothing is rebalanced
+        for free.
+        """
+        logger.info("Starting backtest with fixed rebalance schedule")
 
         portfolio_value = self.initial_capital
         benchmark_value = self.initial_capital
-        current_weights = np.zeros(optimizer.n_assets)
+        # held_weights: what the portfolio actually holds (drifts with prices).
+        # target_weights: the allocation chosen at the last executed rebalance.
+        held_weights = np.zeros(optimizer.n_assets)
+        target_weights = np.zeros(optimizer.n_assets)
 
         valid_dates = (ml_probs.dropna().index
                        .intersection(prices.index)
@@ -1247,6 +1306,22 @@ class BacktestEngine:
             # and copy=False crashes on the read-only arrays pandas 3.0 returns
             daily_ret = np.nan_to_num(daily_ret, nan=0.0)
 
+            # --- 1. Earn today's return on what was held coming INTO today ---
+            # Those weights were chosen at an earlier close. (This loop used to
+            # apply today's return to weights chosen from today's own closing
+            # prices, i.e. the strategy saw the day before trading it.)
+            port_ret = float(np.dot(held_weights, daily_ret))
+            portfolio_value *= (1 + port_ret)
+            if i > start_idx:
+                # Both curves are invested from the first day's close onward.
+                spy_ret = spy_returns.loc[date] if date in spy_returns.index else 0.0
+                benchmark_value *= (1 + spy_ret)
+            if held_weights.sum() > 0 and (1 + port_ret) > 0:
+                # Positions drift with the market between rebalances instead of
+                # being reset to target every day at no cost.
+                held_weights = held_weights * (1 + daily_ret) / (1 + port_ret)
+
+            # --- 2. At today's close, decide whether to trade for tomorrow ---
             ml_prob = ml_probs.loc[date]
             if np.isnan(ml_prob):
                 ml_prob = 0.5
@@ -1291,10 +1366,11 @@ class BacktestEngine:
                         current_golden_cross, current_log_ret_30d, current_rsi_14
                     )
 
-                if current_weights.sum() > 0:
-                    drift = np.abs(new_weights - current_weights)
+                new_weights = np.array(new_weights, dtype=float)
+                if held_weights.sum() > 0:
+                    drift = np.abs(new_weights - held_weights)
                     lazy_mask = drift < self.config.lazy_drift_threshold
-                    new_weights[lazy_mask] = current_weights[lazy_mask]
+                    new_weights[lazy_mask] = held_weights[lazy_mask]
                     weight_sum = new_weights.sum()
                     if weight_sum > 0:
                         new_weights = new_weights / weight_sum
@@ -1302,60 +1378,63 @@ class BacktestEngine:
                 if diagnostics:
                     self.diagnostics_history.append(diagnostics)
 
-                turnover = np.sum(np.abs(new_weights - current_weights))
+                per_asset_turnover = np.abs(new_weights - held_weights)
+                turnover = np.sum(per_asset_turnover)
 
-                if turnover < self.config.min_rebalance_threshold:
-                    days_since_rebalance += 1
-                    continue
+                # Turnover gate: below the threshold the trade is not worth its
+                # fees, so keep holding and look again tomorrow. (This branch
+                # used to `continue`, which skipped the day's return and
+                # dropped the date from both equity curves.)
+                if turnover >= self.config.min_rebalance_threshold:
+                    # Tiered cost: spread + market impact (Almgren-Chriss sqrt model)
+                    spread_cost = np.sum(per_asset_turnover * asset_cost_bps / 10000)
+                    impact_cost = np.sum(np.sqrt(per_asset_turnover) * asset_impact_bps / 10000)
+                    cost = portfolio_value * (spread_cost + impact_cost)
+                    portfolio_value -= cost
+                    total_costs += cost
+                    held_weights = new_weights.copy()
+                    target_weights = new_weights.copy()
 
-                # Tiered cost: spread + market impact (Almgren-Chriss sqrt model)
-                per_asset_turnover = np.abs(new_weights - current_weights)
-                spread_cost = np.sum(per_asset_turnover * asset_cost_bps / 10000)
-                impact_cost = np.sum(np.sqrt(per_asset_turnover) * asset_impact_bps / 10000)
-                cost = portfolio_value * (spread_cost + impact_cost)
-                portfolio_value -= cost
-                total_costs += cost
-                current_weights = new_weights
+                    self.transaction_costs.append(cost)
+                    self.rebalance_periods_used.append(rebalance_period)
+                    days_since_rebalance = 0
 
-                self.transaction_costs.append(cost)
-                self.rebalance_periods_used.append(rebalance_period)
-                days_since_rebalance = 0
+                    is_buy_signal = 1 if regime == 'RISK_ON' else 0
+                    self.buy_signals.append(is_buy_signal)
+                    self.actual_outcomes.append(i)
 
-                is_buy_signal = 1 if regime == 'RISK_ON' else 0
-                self.buy_signals.append(is_buy_signal)
-                self.actual_outcomes.append(i)
-
-                self.weights_history.append({
-                    'date': date,
-                    'regime': regime,
-                    'weights': dict(zip(optimizer.assets, current_weights)),
-                    'ir_scores': current_ir.to_dict(),
-                    'effective_n': diagnostics.get('effective_n', 0) if diagnostics else 0,
-                    'rebalance_period': rebalance_period,
-                    'method': method
-                })
+                    self.weights_history.append({
+                        'date': date,
+                        'regime': regime,
+                        'weights': dict(zip(optimizer.assets, target_weights)),
+                        'ir_scores': current_ir.to_dict(),
+                        'effective_n': diagnostics.get('effective_n', 0) if diagnostics else 0,
+                        'rebalance_period': rebalance_period,
+                        'method': method
+                    })
             else:
                 regime = self.regimes[-1] if self.regimes else 'RISK_REDUCED'
 
-            portfolio_value *= (1 + np.dot(current_weights, daily_ret))
-            spy_ret = spy_returns.loc[date] if date in spy_returns.index else 0.0
-            benchmark_value *= (1 + spy_ret)
-
             # RL portfolio state hook — allows RLRegimeClassifier to track portfolio evolution
             if hasattr(classifier, 'update_portfolio_state'):
-                classifier.update_portfolio_state(portfolio_value, benchmark_value, current_weights, date)
+                classifier.update_portfolio_state(portfolio_value, benchmark_value, held_weights, date)
 
             self.dates.append(date)
             self.portfolio_values.append(portfolio_value)
             self.benchmark_values.append(benchmark_value)
             self.regimes.append(regime)
             self.ml_probs.append(ml_prob)
+            # Holdings at this close, after any trade: tomorrow's exposure.
+            self.holdings_history.append(held_weights.copy())
 
             days_since_rebalance += 1
 
         self._calculate_sniper_score(prices, valid_dates)
 
-        self.final_weights = current_weights.copy()
+        # final_weights stays the last chosen allocation (what the dashboard
+        # and the Monte Carlo read); final_holdings is where it has drifted to.
+        self.final_weights = target_weights.copy()
+        self.final_holdings = held_weights.copy()
         self.final_ir = information_ratio.iloc[-1]
         self.final_diagnostics = self.diagnostics_history[-1] if self.diagnostics_history else {}
 
@@ -1396,6 +1475,21 @@ class BacktestEngine:
         self.sniper_score = correct_buys / total_buy_signals
 
     @staticmethod
+    def _annualisation(index: pd.Index) -> Tuple[float, float]:
+        """(years spanned, rows per year), measured from the dates themselves.
+
+        Counting rows and dividing by 252 is only right on a trading-day
+        index; measuring elapsed time keeps CAGR and volatility correct on any
+        calendar. Falls back to the 252 convention for a non-date index.
+        """
+        n = len(index)
+        if n > 1 and isinstance(index, pd.DatetimeIndex):
+            years = (index[-1] - index[0]).days / 365.25
+            if years > 0:
+                return years, (n - 1) / years
+        return n / 252, 252.0
+
+    @staticmethod
     def _period_metrics(results_slice: pd.DataFrame, risk_free_rate: float) -> Dict:
         """Compute CAGR / vol / Sharpe / max-DD for an arbitrary results slice."""
         port = results_slice['Portfolio']
@@ -1404,13 +1498,14 @@ class BacktestEngine:
         port_ret = port.pct_change().dropna()
         bench_ret = bench.pct_change().dropna()
 
-        years = max(len(results_slice) / 252, 0.1)
+        years, periods_per_year = BacktestEngine._annualisation(results_slice.index)
+        years = max(years, 0.1)
 
         port_cagr = (port.iloc[-1] / port.iloc[0]) ** (1 / years) - 1
         bench_cagr = (bench.iloc[-1] / bench.iloc[0]) ** (1 / years) - 1
 
-        port_vol = port_ret.std() * np.sqrt(252)
-        bench_vol = bench_ret.std() * np.sqrt(252)
+        port_vol = port_ret.std() * np.sqrt(periods_per_year)
+        bench_vol = bench_ret.std() * np.sqrt(periods_per_year)
 
         port_sharpe = (port_cagr - risk_free_rate) / port_vol if port_vol > 0 else 0
         bench_sharpe = (bench_cagr - risk_free_rate) / bench_vol if bench_vol > 0 else 0
@@ -1439,13 +1534,13 @@ class BacktestEngine:
         port_ret = results['Portfolio'].pct_change().dropna()
         bench_ret = results['Benchmark'].pct_change().dropna()
 
-        years = len(results) / 252
+        years, periods_per_year = self._annualisation(results.index)
 
         port_cagr = (results['Portfolio'].iloc[-1] / self.initial_capital) ** (1 / years) - 1
         bench_cagr = (results['Benchmark'].iloc[-1] / self.initial_capital) ** (1 / years) - 1
 
-        port_vol = port_ret.std() * np.sqrt(252)
-        bench_vol = bench_ret.std() * np.sqrt(252)
+        port_vol = port_ret.std() * np.sqrt(periods_per_year)
+        bench_vol = bench_ret.std() * np.sqrt(periods_per_year)
 
         rf = self.config.risk_free_rate
         port_sharpe = (port_cagr - rf) / port_vol if port_vol > 0 else 0
@@ -1867,6 +1962,11 @@ def load_data_cached(start_date: str = '2010-01-01'):
 ARTIFACT_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "artifacts", "classifier_cache.joblib")
 ARTIFACT_MAX_AGE_DAYS = 10
+# Bump whenever the data calendar, the features or the training procedure
+# change in a way that makes previously saved probabilities wrong to reuse.
+#   2: trading-day calendar, purged walk-forward, NaN (not "down") labels for
+#      days whose outcome is not known yet.
+ARTIFACT_SCHEMA = 2
 
 
 def _load_classifier_artifact(features: pd.DataFrame):
@@ -1878,6 +1978,9 @@ def _load_classifier_artifact(features: pd.DataFrame):
         if not os.path.exists(ARTIFACT_PATH):
             return None
         payload = joblib.load(ARTIFACT_PATH)
+        if payload.get("schema") != ARTIFACT_SCHEMA:
+            logger.info("Classifier artifact was built by an older training procedure — retraining.")
+            return None
         age_days = (pd.Timestamp.utcnow() - pd.Timestamp(payload["generated"])).days
         if age_days > ARTIFACT_MAX_AGE_DAYS:
             logger.info(f"Classifier artifact is {age_days}d old — retraining.")
@@ -1901,6 +2004,7 @@ def save_classifier_artifact(classifier, ml_probs: pd.Series) -> str:
     os.makedirs(os.path.dirname(ARTIFACT_PATH), exist_ok=True)
     joblib.dump(
         {
+            "schema": ARTIFACT_SCHEMA,
             "generated": pd.Timestamp.utcnow().isoformat(),
             "classifier": classifier,
             "ml_probs": ml_probs,

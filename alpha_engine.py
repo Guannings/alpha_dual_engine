@@ -1253,7 +1253,8 @@ class BacktestEngine:
             rsi_14: pd.DataFrame,
             classifier: AdaptiveRegimeClassifier,
             optimizer: 'AlphaDominatorOptimizer',
-            lookback_days: int = 252
+            lookback_days: int = 252,
+            start_offset: int = 0
     ) -> pd.DataFrame:
         """Execute backtest with a fixed rebalance schedule and a turnover gate.
 
@@ -1264,6 +1265,10 @@ class BacktestEngine:
              that close (costs charged there) and first earns on t+1.
         Between trades the holdings drift with prices; nothing is rebalanced
         for free.
+
+        start_offset delays the first day, and with it the whole rebalance
+        cycle, by that many trading days. Results depend a lot on where the
+        cycle starts, so honest reporting averages over several offsets.
         """
         logger.info("Starting backtest with fixed rebalance schedule")
 
@@ -1281,7 +1286,7 @@ class BacktestEngine:
                        .intersection(raw_momentum.dropna().index)
                        .intersection(information_ratio.dropna().index))
 
-        start_idx = lookback_days
+        start_idx = lookback_days + max(int(start_offset), 0)
         if start_idx >= len(valid_dates):
             raise ValueError("Insufficient data")
 
@@ -2282,7 +2287,9 @@ def main():
             value=False,
             key="use_rl_agent",
             disabled=not RL_BACKEND_AVAILABLE,
-            help="Replace rule-based regime classifier with trained PPO agent (MLX)"
+            help="Experimental. A trained PPO agent (MLX) picks the regime instead of the rules; "
+                 "the optimiser still picks the weights. It did not beat the rule-based strategy "
+                 "on the held-out years (README, Section IX)."
         )
 
         use_hierarchical_rl = st.checkbox(
@@ -2290,7 +2297,9 @@ def main():
             value=False,
             key="use_hierarchical_rl",
             disabled=not RL_BACKEND_AVAILABLE,
-            help="Both RL agents: high-level regime + low-level weights"
+            help="Experimental. The regime comes from the same rule as the baseline; a trained PPO "
+                 "agent picks the weights instead of the optimiser. It did not beat the rule-based "
+                 "strategy on the held-out years (README, Section IX)."
         )
 
         if not RL_BACKEND_AVAILABLE:
@@ -2397,10 +2406,10 @@ def main():
         else:
             missing = []
             if hier_controller.regime_agent.model is None:
-                missing.append("regime model (`python train_100k.py`)")
+                missing.append("regime model (`python tools/rl_experiment.py train --agent regime ...`)")
             if hier_controller.weight_agent.model is None:
-                missing.append("weight model (`python train_weight_agent.py`)")
-            st.warning(f"Missing trained models: {', '.join(missing)}. Falling back to rule-based.")
+                missing.append("weight model (`python tools/rl_experiment.py train --agent weight ...`)")
+            st.warning(f"Missing or outdated trained models: {', '.join(missing)}. Falling back to rule-based.")
     elif use_rl_agent:
         from rl_regime_agent import RLRegimeClassifier
         with _COMPUTE_LOCK:
@@ -2411,7 +2420,8 @@ def main():
                 ml_probs = rl_classifier.walk_forward_train(features, returns['SPY'])
             classifier = rl_classifier
         else:
-            st.warning("No trained RL model found. Run `python rl_regime_agent.py --train 100000` first. Falling back to rule-based.")
+            st.warning("No current RL regime model found. Train one with "
+                       "`python tools/rl_experiment.py train --agent regime ...`. Falling back to rule-based.")
 
     # ==========================================================================
     # RUN BACKTEST
@@ -2447,6 +2457,13 @@ def main():
                 log_ret_30d, rsi_14, baseline_classifier, optimizer
             )
             baseline_metrics = baseline_engine.calculate_metrics(baseline_results)
+
+    # Rows used by the "RL vs rule-based" tables. The regime agent runs on a
+    # constant probability, so its backtest can begin years before the
+    # baseline's; a comparison is only fair on the days both runs cover.
+    rl_results_cmp = results
+    if baseline_metrics is not None and results.index[0] < baseline_results.index[0]:
+        rl_results_cmp = results[results.index >= baseline_results.index[0]]
 
     # ==========================================================================
     # HEADER METRICS
@@ -2598,17 +2615,23 @@ def main():
     if use_hierarchical_rl or use_rl_agent:
         with tab4:
             st.markdown("### RL Agent Diagnostics")
+            st.warning(
+                "**Experimental.** In the December 2026 evaluation (8 weight-agent seeds, 6 regime-agent "
+                "seeds, 10 rebalance start days each) neither agent beat the rule-based strategy on the "
+                "held-out years 2024–2026. Both RL modes are kept as experiments and are off by default. "
+                "The numbers are in the README, Section IX."
+            )
 
             if use_hierarchical_rl:
                 st.markdown(
-                    "The **Hierarchical RL** system uses two trained neural networks working together: "
-                    "a **regime agent** (high-level) that reads macro conditions and chooses a market stance "
-                    "(RISK_ON, RISK_REDUCED, or DEFENSIVE), and a **weight agent** (low-level) that decides "
-                    "exactly how much to allocate to each of the 12 assets given the chosen regime. "
-                    "Both agents were trained with PPO (Proximal Policy Optimization) on historical data. "
-                    "During training, the weight agent learns from **soft constraint penalties** — it feels "
-                    "the cost of over-concentrating or holding ineligible assets, rather than having its "
-                    "decisions overwritten by hard rules."
+                    "In this mode the market stance (RISK_ON, RISK_REDUCED, or DEFENSIVE) comes from the "
+                    "same rule the baseline uses, and a trained **weight agent** decides how much to "
+                    "allocate to each of the 12 assets given that stance. The trained regime agent is "
+                    "not used here; it is the separate *Use RL Agent* option. "
+                    "The weight agent was trained with PPO (Proximal Policy Optimization) on data to the "
+                    "end of 2021. Its raw output then passes through a constraint layer (eligibility, "
+                    "caps, floors), a 50% momentum tilt and a growth-anchor floor before it becomes the "
+                    "portfolio."
                 )
             else:
                 st.markdown(
@@ -2780,13 +2803,25 @@ def main():
                 # --- Full-period table ---
                 rl_m = metrics['portfolio']
                 bl_m = baseline_metrics['portfolio']
+                rl_costs = f"${metrics['total_costs']:,.0f}"
+                if rl_results_cmp is not results:
+                    # Same dates as the baseline, and $100,000 invested on the first of them.
+                    rl_m = dict(BacktestEngine._period_metrics(rl_results_cmp, config.risk_free_rate)['portfolio'])
+                    rl_m['final_value'] = (engine.initial_capital * rl_results_cmp['Portfolio'].iloc[-1]
+                                           / rl_results_cmp['Portfolio'].iloc[0])
+                    rl_costs = "—"
+                    st.caption(
+                        f"The RL run starts on {results.index[0].date()} and the rule-based run on "
+                        f"{baseline_results.index[0].date()}. The tables below use only the days both "
+                        "cover; the RL final value is $100,000 invested on the first of those days."
+                    )
                 comp_df = pd.DataFrame({
                     'Metric': ['CAGR', 'Sharpe', 'Max Drawdown', 'Volatility', 'Final Value',
                                'Total Costs'],
                     'RL Agent': [f"{rl_m['cagr']:.2%}", f"{rl_m['sharpe']:.3f}",
                                  f"{rl_m['max_drawdown']:.2%}", f"{rl_m['volatility']:.2%}",
                                  f"${rl_m['final_value']:,.0f}",
-                                 f"${metrics['total_costs']:,.0f}"],
+                                 rl_costs],
                     'Rule-Based': [f"{bl_m['cagr']:.2%}", f"{bl_m['sharpe']:.3f}",
                                    f"{bl_m['max_drawdown']:.2%}", f"{bl_m['volatility']:.2%}",
                                    f"${bl_m['final_value']:,.0f}",
@@ -2796,27 +2831,31 @@ def main():
 
                 sharpe_diff = rl_m['sharpe'] - bl_m['sharpe']
                 if sharpe_diff >= 0:
-                    st.success(f"RL agent Sharpe is {sharpe_diff:+.3f} vs baseline")
+                    st.info(f"RL agent Sharpe is {sharpe_diff:+.3f} vs baseline over the full period. "
+                            "Most of that period is data the agent was trained on, so this is not "
+                            "evidence that it works; the held-out split below is the fair test.")
                 else:
                     st.error(f"RL agent Sharpe is {sharpe_diff:+.3f} vs baseline — consider using rule-based")
 
                 # --- In-Sample vs Out-of-Sample breakdown ---
                 rl_train_cutoff = pd.Timestamp('2024-01-01')
-                rl_oos_mask = results.index >= rl_train_cutoff
+                rl_oos_mask = rl_results_cmp.index >= rl_train_cutoff
                 bl_oos_mask = baseline_results.index >= rl_train_cutoff
 
                 if rl_oos_mask.any() and (~rl_oos_mask).sum() > 50:
                     st.markdown("---")
                     st.markdown("#### In-Sample vs Out-of-Sample")
                     st.caption(
-                        f"**Training cutoff: {rl_train_cutoff.date()}** — Both RL models were trained "
-                        "on data up to this date. Everything after is genuinely out-of-sample. "
-                        "If the RL agent's OOS Sharpe drops significantly vs in-sample, it suggests overfitting."
+                        f"**Held out from {rl_train_cutoff.date()}.** The RL models were fitted on data "
+                        "to 2021-12-31 and their checkpoint was chosen on 2022–2023, so \"in-sample\" "
+                        "here covers both of those periods. Nothing from 2024 on was used to train or "
+                        "choose them. If the RL agent's OOS Sharpe drops significantly vs in-sample, "
+                        "it suggests overfitting."
                     )
 
                     rf = config.risk_free_rate
-                    rl_is = BacktestEngine._period_metrics(results[~rl_oos_mask], rf)['portfolio']
-                    rl_oos = BacktestEngine._period_metrics(results[rl_oos_mask], rf)['portfolio']
+                    rl_is = BacktestEngine._period_metrics(rl_results_cmp[~rl_oos_mask], rf)['portfolio']
+                    rl_oos = BacktestEngine._period_metrics(rl_results_cmp[rl_oos_mask], rf)['portfolio']
                     bl_is = BacktestEngine._period_metrics(baseline_results[~bl_oos_mask], rf)['portfolio']
                     bl_oos = BacktestEngine._period_metrics(baseline_results[bl_oos_mask], rf)['portfolio']
 
@@ -2842,9 +2881,12 @@ def main():
                             f"(baseline drops {bl_sharpe_decay:.3f}). Possible overfitting."
                         )
                     elif rl_oos['sharpe'] >= bl_oos['sharpe']:
-                        st.success(
+                        st.info(
                             f"RL out-of-sample Sharpe ({rl_oos['sharpe']:.3f}) "
-                            f">= baseline ({bl_oos['sharpe']:.3f}) — good generalization."
+                            f">= baseline ({bl_oos['sharpe']:.3f}) in this run. One run is one draw: "
+                            "the result moves a lot with the day the rebalance cycle starts. Averaged "
+                            "over ten start days and all trained seeds, the rule-based strategy was "
+                            "ahead (README, Section IX)."
                         )
 
                     # --- Walk-Forward Validation (rolling 2-year windows) ---
@@ -2856,17 +2898,17 @@ def main():
                     )
 
                     wf_rows = []
-                    all_dates = results.index
+                    all_dates = rl_results_cmp.index
                     start_year = all_dates[0].year
                     end_year = all_dates[-1].year
                     for yr_start in range(max(start_year, 2014), end_year - 1, 2):
                         w_start = pd.Timestamp(f"{yr_start}-01-01")
                         w_end = pd.Timestamp(f"{yr_start + 2}-01-01")
-                        rl_mask = (results.index >= w_start) & (results.index < w_end)
+                        rl_mask = (rl_results_cmp.index >= w_start) & (rl_results_cmp.index < w_end)
                         bl_mask = (baseline_results.index >= w_start) & (baseline_results.index < w_end)
                         if rl_mask.sum() < 100 or bl_mask.sum() < 100:
                             continue
-                        rl_m = BacktestEngine._period_metrics(results[rl_mask], rf)['portfolio']
+                        rl_m = BacktestEngine._period_metrics(rl_results_cmp[rl_mask], rf)['portfolio']
                         bl_m = BacktestEngine._period_metrics(baseline_results[bl_mask], rf)['portfolio']
                         is_oos = "OOS" if w_start >= rl_train_cutoff else "IS"
                         wf_rows.append({
@@ -2893,7 +2935,10 @@ def main():
     # ==========================================================================
     # ABLATION TEST (inside RL Diagnostics tab4)
     # ==========================================================================
-    if (use_hierarchical_rl or use_rl_agent) and baseline_metrics is not None:
+    # Hierarchical mode only: the ablation swaps out the weight model, and the
+    # regime-only mode has no weight model to swap (its weights come from the
+    # optimiser), so there the table compared two unrelated pipelines.
+    if use_hierarchical_rl and baseline_metrics is not None:
         with tab4:
             st.markdown("---")
             st.markdown("#### Ablation Test: Is the RL Agent Doing Real Work?")
@@ -3031,10 +3076,11 @@ def main():
                     st.markdown(
                         f"The constraint layer alone (with random inputs) produces a Sharpe of "
                         f"**{constraint_only_sharpe:.3f}**. The trained RL agent pushes this to "
-                        f"**{rl_s:.3f}**, an improvement of **{rl_lift:+.3f}** — meaning "
-                        f"**{rl_pct:.0f}%** of the total Sharpe is attributable to the RL agent's "
-                        f"learned allocation decisions, while {100 - rl_pct:.0f}% comes from the "
-                        f"constraint layer and post-processing pipeline."
+                        f"**{rl_s:.3f}**, a difference of **{rl_lift:+.3f}**, or "
+                        f"**{rl_pct:.0f}%** of the total Sharpe on this run; the other "
+                        f"{100 - rl_pct:.0f}% comes from the constraint layer and post-processing "
+                        f"pipeline. This is one run with one random draw, and most of the period is "
+                        f"data the agent was trained on, so read it as a description rather than proof."
                     )
 
                     rl_oos_val = _p_sharpe(results)
@@ -3042,10 +3088,12 @@ def main():
                     eq_oos_val = _p_sharpe(eq_res)
 
                     if rl_oos_val > rand_oos_val and rl_oos_val > eq_oos_val:
-                        st.success(
+                        st.info(
                             f"The RL agent's OOS Sharpe ({rl_oos_val:.3f}) exceeds both "
-                            f"Random ({rand_oos_val:.3f}) and Equal ({eq_oos_val:.3f}) ablations. "
-                            f"The learned policy generalizes to unseen data — this is not constraint overfitting."
+                            f"Random ({rand_oos_val:.3f}) and Equal ({eq_oos_val:.3f}) ablations in this "
+                            f"run. One run with one random draw is weak evidence; the README "
+                            f"(Section IX) reports the same comparison over ten start days against "
+                            f"five untrained networks."
                         )
                     elif rl_oos_val > rand_oos_val:
                         st.warning(

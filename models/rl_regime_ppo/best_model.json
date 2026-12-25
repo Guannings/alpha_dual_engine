@@ -1,1 +1,1 @@
-{"obs_dim": 25, "n_actions": 3, "hidden": 64}
+{"obs_dim": 25, "n_actions": 3, "hidden": 64, "env_version": 2, "seed": 1, "fit_end_date": "2021-12-31", "validation_end_date": "2023-12-31"}

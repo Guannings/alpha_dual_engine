@@ -59,6 +59,11 @@ mx.set_default_device(mx.cpu)
 WEIGHT_MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "rl_weight_ppo")
 
 REGIME_MAP = {0: 'RISK_ON', 1: 'RISK_REDUCED', 2: 'DEFENSIVE'}
+REGIME_TO_ACTION = {v: k for k, v in REGIME_MAP.items()}
+# Bumped when the environment's timing or inputs change, so a model trained
+# under older rules is never loaded as if it were current.
+#   2: next-day returns, served regime rule, real classifier probabilities.
+ENV_VERSION = 2
 
 
 # =============================================================================
@@ -454,8 +459,10 @@ class ContinuousActorCritic(nn.Module):
         self.shared2 = nn.Linear(hidden, hidden)
         self.mu_head = nn.Linear(hidden, n_assets)
         self.value_head = nn.Linear(hidden, 1)
-        # State-independent log_std
-        self._log_std = mx.zeros((n_assets,))
+        # State-independent log_std. Public name on purpose: MLX leaves
+        # underscore-prefixed attributes out of parameters(), so `_log_std`
+        # was never trained or saved and the entropy bonus did nothing.
+        self.log_std = mx.zeros((n_assets,))
 
     def __call__(self, x: mx.array) -> Tuple[mx.array, mx.array, mx.array]:
         """Returns (mu, log_std, state_value)."""
@@ -464,7 +471,7 @@ class ContinuousActorCritic(nn.Module):
         mu = self.mu_head(h)
         value = self.value_head(h).squeeze(-1)
         # Broadcast log_std to batch size
-        log_std = mx.broadcast_to(self._log_std, mu.shape)
+        log_std = mx.broadcast_to(self.log_std, mu.shape)
         return mu, log_std, value
 
     def get_action_and_value(self, obs_np: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float]:
@@ -606,18 +613,16 @@ class WeightBacktestEnv(gym.Env):
         train_end_date: Optional[str] = None,
         noise_sigma: float = 0.0,
         lookback_days: int = 252,
-        high_level_model_path: Optional[str] = None,
+        start_date: Optional[str] = None,
+        phase: int = 0,
+        randomize_phase: bool = False,
+        seed: Optional[int] = None,
+        high_level_model_path: Optional[str] = None,  # unused, kept for old callers
     ):
         super().__init__()
 
         from alpha_engine import StrategyConfig, DataManager, BacktestEngine
-        from rl_regime_agent import (
-            ActorCritic as HighLevelActorCritic,
-            ObservationBuilder as HighLevelObsBuilder,
-            DifferentialSharpeReward,
-            _load_mlx_model,
-            MODEL_DIR as REGIME_MODEL_DIR,
-        )
+        from rl_regime_agent import DifferentialSharpeReward
 
         self.config = config or StrategyConfig()
         self.optimizer = optimizer
@@ -681,20 +686,20 @@ class WeightBacktestEnv(gym.Env):
         self.asset_cost_bps = BacktestEngine._get_asset_cost_bps(optimizer.assets)
         # Rebalance schedule
         self.rebalance_period = self.config.rebalance_period
+        # First decision day: after the lookback, and not before start_date.
+        # (Slicing the data to a start date instead would waste the first
+        # `lookback_days` rows of the window that is meant to be evaluated.)
         self.start_idx = self.lookback_days
+        if start_date is not None:
+            self.start_idx = max(self.start_idx, int(self.valid_dates.searchsorted(pd.Timestamp(start_date))))
+        # Which day of the rebalance cycle the episode starts on. Results move a
+        # lot with this alone, so training draws a new one every episode and
+        # evaluation averages over several.
+        self.phase = int(phase) % self.rebalance_period
+        self.randomize_phase = randomize_phase
+        self._rng = np.random.default_rng(seed)
         self._precompute_rebalance_schedule()
-
-        # Load frozen high-level model
-        hl_path = high_level_model_path or os.path.join(REGIME_MODEL_DIR, "best_model")
-        try:
-            self.high_level_model = _load_mlx_model(hl_path)
-            logger.info(f"Loaded frozen high-level model from {hl_path}")
-        except FileNotFoundError:
-            self.high_level_model = None
-            logger.warning(f"No high-level model at {hl_path} — will use random regimes")
-
-        # High-level observation builder
-        self.hl_obs_builder = HighLevelObsBuilder()
+        self._benchmark_ticker = DataManager.BENCHMARK_TICKER
 
         # Low-level observation builder
         self.weight_obs_builder = WeightObservationBuilder()
@@ -740,9 +745,14 @@ class WeightBacktestEnv(gym.Env):
         self._portfolio_values_history: List[float] = []
         self._benchmark_values_history: List[float] = []
 
+    def set_phase(self, phase: int) -> None:
+        """Move the whole rebalance cycle by `phase` trading days."""
+        self.phase = int(phase) % self.rebalance_period
+        self._precompute_rebalance_schedule()
+
     def _precompute_rebalance_schedule(self):
         self.rebalance_indices = []
-        idx = self.start_idx
+        idx = self.start_idx + self.phase
         while idx < len(self.valid_dates):
             self.rebalance_indices.append(idx)
             idx += self.rebalance_period
@@ -751,6 +761,8 @@ class WeightBacktestEnv(gym.Env):
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
+        if self.randomize_phase:
+            self.set_phase(int(self._rng.integers(0, self.rebalance_period)))
         self._episode_step = 0
         self._portfolio_value = 100000.0
         self._benchmark_value = 100000.0
@@ -759,63 +771,28 @@ class WeightBacktestEnv(gym.Env):
         self._portfolio_values_history = [100000.0]
         self._benchmark_values_history = [100000.0]
         self.weight_obs_builder.reset()
-        self.hl_obs_builder.reset()
         self.reward_fn.reset()
 
         obs = self._get_observation()
         return obs, {}
 
     def _get_regime_action(self, date) -> int:
-        """Get regime from frozen high-level model (deterministic).
+        """The regime this agent is given when it is actually used.
 
-        FIX: Uses benchmark values (not portfolio values) for the regime agent's
-        observation so the weight agent's tracking error doesn't bias regime selection.
+        The app's hierarchical mode does not ask the RL regime agent; it
+        applies the rule (SPY above its 200-day SMA -> RISK_ON, otherwise the
+        classifier probability picks RISK_REDUCED or DEFENSIVE). Training used
+        to take the regime from a frozen PPO regime model instead, so the
+        regime input the agent learned on was not the one it met at inference.
         """
-        if self.high_level_model is None:
-            return np.random.randint(0, 3)
-
-        idx = self.valid_dates.get_loc(date)
-
+        spy = self._benchmark_ticker
+        spy_above = bool(self.above_sma.loc[date, spy]) if spy in self.above_sma.columns else True
+        if spy_above:
+            return REGIME_TO_ACTION['RISK_ON']
         ml_prob_val = self.ml_probs.loc[date]
         if np.isnan(ml_prob_val):
             ml_prob_val = 0.5
-
-        bv_arr = np.array(self._benchmark_values_history)
-
-        def _trailing_return(arr, n):
-            if len(arr) < n + 1:
-                return 0.0
-            return (arr[-1] / arr[-n - 1]) - 1.0
-
-        peak_bv = max(bv_arr) if len(bv_arr) > 0 else self._benchmark_value
-        current_dd = (self._benchmark_value - peak_bv) / peak_bv if peak_bv > 0 else 0.0
-
-        hl_obs = self.hl_obs_builder.build(
-            features_row=self.features.loc[date],
-            current_weights=self._current_weights,
-            equity_indices=self.equity_indices,
-            safe_haven_indices=self.safe_haven_indices,
-            crypto_indices=self.crypto_indices,
-            portfolio_value=self._benchmark_value,
-            initial_capital=100000.0,
-            days_since_rebalance=self.rebalance_period,
-            rebalance_period=self.rebalance_period,
-            current_drawdown=current_dd,
-            above_sma=self.above_sma.loc[date],
-            raw_momentum=self.raw_momentum.loc[date],
-            asset_volatilities=self.asset_volatilities.loc[date],
-            information_ratio=self.information_ratio.loc[date],
-            ml_prob=ml_prob_val,
-            golden_cross=self.golden_cross.loc[date],
-            equity_tickers=self.equity_tickers,
-            portfolio_returns_5d=_trailing_return(bv_arr, 5),
-            portfolio_returns_21d=_trailing_return(bv_arr, 21),
-            portfolio_returns_63d=_trailing_return(bv_arr, 63),
-            benchmark_returns_21d=_trailing_return(bv_arr, 21),
-            noise_sigma=0.0,
-        )
-
-        return self.high_level_model.predict_deterministic(hl_obs)
+        return REGIME_TO_ACTION['RISK_REDUCED' if ml_prob_val > 0.55 else 'DEFENSIVE']
 
     def _get_observation(self) -> np.ndarray:
         if self._episode_step >= len(self.rebalance_indices):
@@ -926,7 +903,12 @@ class WeightBacktestEnv(gym.Env):
         window_port_returns = []
         window_bench_returns = []
 
-        for day_idx in range(rebal_idx, min(end_idx, len(self.valid_dates))):
+        # Weights chosen at the close of the rebalance day first earn the NEXT
+        # day's return, and keep earning through the next rebalance day itself
+        # (that day's return belongs to the weights held coming into it). The
+        # loop used to start at rebal_idx, i.e. the weights earned the return
+        # of the very day whose closing prices they were chosen from.
+        for day_idx in range(rebal_idx + 1, min(end_idx + 1, len(self.valid_dates))):
             day = self.valid_dates[day_idx]
             daily_ret = self.returns.loc[day][self.optimizer.assets].values
             daily_ret = np.nan_to_num(daily_ret, nan=0.0)
@@ -1032,9 +1014,21 @@ class WeightRLTrainer:
         train_end_date: str = "2023-12-31",
         total_timesteps: int = 200_000,
         model_dir: str = WEIGHT_MODEL_DIR,
+        seed: int = 0,
+        fit_end_date: str = "2021-12-31",
+        val_start_date: str = "2022-01-01",
     ):
         from alpha_engine import StrategyConfig
         self.config = config or StrategyConfig()
+        # Three periods that never overlap:
+        #   fit        up to fit_end_date         — the only data PPO trains on
+        #   validation val_start_date..train_end_date — picks the checkpoint
+        #   test       after train_end_date       — never seen here
+        # (Training used to run to 2022-12-31 while "validation" started on
+        # 2022-01-01, so the checkpoint was chosen partly on training data.)
+        self.fit_end_date = fit_end_date
+        self.val_start_date = val_start_date
+        self.seed = seed
         self.train_end_date = train_end_date
         self.total_timesteps = total_timesteps
         self.model_dir = model_dir
@@ -1058,23 +1052,17 @@ class WeightRLTrainer:
         if train:
             return WeightBacktestEnv(
                 **self._data_kwargs,
-                train_end_date='2022-12-31',
+                train_end_date=self.fit_end_date,
                 noise_sigma=0.05,
+                randomize_phase=True,
+                seed=self.seed,
             )
-        else:
-            val_kwargs = {}
-            val_start = pd.Timestamp('2022-01-01')
-            val_end = pd.Timestamp(self.train_end_date)
-            for key, val in self._data_kwargs.items():
-                if isinstance(val, (pd.DataFrame, pd.Series)):
-                    val_kwargs[key] = val[(val.index >= val_start) & (val.index <= val_end)]
-                else:
-                    val_kwargs[key] = val
-            return WeightBacktestEnv(
-                **val_kwargs,
-                train_end_date=None,
-                noise_sigma=0.0,
-            )
+        return WeightBacktestEnv(
+            **self._data_kwargs,
+            train_end_date=self.train_end_date,
+            start_date=self.val_start_date,
+            noise_sigma=0.0,
+        )
 
     def train(self) -> ContinuousActorCritic:
         """Run continuous PPO training with MLX."""
@@ -1093,7 +1081,9 @@ class WeightRLTrainer:
         patience = 999  # Disabled; rely on checkpoints + best_model selection
         evals_without_improvement = 0
 
-        logger.info(f"Starting weight PPO training: {self.total_timesteps} timesteps")
+        np.random.seed(self.seed)
+        mx.random.seed(self.seed)
+        logger.info(f"Starting weight PPO training: {self.total_timesteps} timesteps, seed {self.seed}")
         print(f"Weight agent: MLX backend (continuous PPO)", flush=True)
 
         train_env = self._make_env(train=True)
@@ -1267,9 +1257,17 @@ class WeightRLTrainer:
         logger.info(f"Weight training complete{stop_msg}. {episode_count} episodes, {total_steps} timesteps.")
         return self.model
 
+    VAL_PHASE_STEP = 8
+
     def _run_eval(self, env: WeightBacktestEnv, n_episodes: int = 3) -> float:
+        """Deterministic validation reward, averaged over rebalance start days.
+
+        One pass over the validation window is only a handful of decisions and
+        its score depends heavily on which day the cycle happens to start, so
+        the same policy is scored at several start days and averaged."""
         rewards = []
-        for _ in range(n_episodes):
+        for phase in range(0, env.rebalance_period, self.VAL_PHASE_STEP):
+            env.set_phase(phase)
             obs, _ = env.reset()
             total_reward = 0.0
             done = False
@@ -1288,7 +1286,9 @@ class WeightRLTrainer:
         import mlx.utils as mlx_utils
         mx.save_safetensors(weights_path, dict(mlx_utils.tree_flatten(self.model.parameters())))
         with open(config_path, 'w') as f:
-            json.dump({'obs_dim': 103, 'n_assets': self.n_assets, 'hidden': 128}, f)
+            json.dump({'obs_dim': 103, 'n_assets': self.n_assets, 'hidden': 128,
+                       'env_version': ENV_VERSION, 'seed': self.seed,
+                       'fit_end_date': self.fit_end_date, 'validation_end_date': self.train_end_date}, f)
         logger.info(f"Weight model saved to {path}")
 
     def evaluate(self, n_episodes: int = 5) -> Dict:
@@ -1344,6 +1344,11 @@ def _load_weight_model(path: str) -> ContinuousActorCritic:
             cfg = json.load(f)
     else:
         cfg = {'obs_dim': 103, 'n_assets': 12, 'hidden': 128}
+
+    if os.path.exists(weights_path) and cfg.get('env_version') != ENV_VERSION:
+        raise FileNotFoundError(
+            f"Weight model at {path} was trained under an older environment "
+            f"(version {cfg.get('env_version')}, need {ENV_VERSION}); retrain it.")
 
     model = ContinuousActorCritic(
         obs_dim=cfg['obs_dim'],
@@ -1527,13 +1532,13 @@ class HierarchicalRLController:
     duck-typing in BacktestEngine.run().
     """
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, weight_model_path: Optional[str] = None):
         from alpha_engine import StrategyConfig
         from rl_regime_agent import RLRegimeClassifier, REGIME_TO_ACTION
 
         self.config = config or StrategyConfig()
         self.regime_agent = RLRegimeClassifier(config=self.config)
-        self.weight_agent = RLWeightAgent(config=self.config)
+        self.weight_agent = RLWeightAgent(model_path=weight_model_path, config=self.config)
         self._regime_to_action = REGIME_TO_ACTION
         self._last_regime = 'RISK_ON'
 
@@ -1626,7 +1631,13 @@ class HierarchicalRLController:
         )
 
     def walk_forward_train(self, features, returns, initial_train_years=5, step_months=12):
-        return pd.Series(0.5, index=features.index)
+        """Regime probabilities from the same walk-forward classifier the
+        rule-based strategy uses, so both modes switch regime on identical
+        signals and differ only in who chooses the weights. (This used to
+        return a constant 0.5, which made RISK_REDUCED unreachable here.)"""
+        from alpha_engine import AdaptiveRegimeClassifier
+        self._classifier = AdaptiveRegimeClassifier(self.config)
+        return self._classifier.walk_forward_train(features, returns, initial_train_years, step_months)
 
     def get_shap_figure(self):
         return self.regime_agent.get_shap_figure()
@@ -1792,36 +1803,12 @@ if __name__ == '__main__':
     print(f"\n   Steps: {step_count}, Total reward: {total_reward:.3f}")
     print(f"   Final PV: ${env._portfolio_value:,.0f}")
 
-    if '--train' in sys.argv:
-        ts = 50_000
-        idx = sys.argv.index('--train')
-        if idx + 1 < len(sys.argv):
-            try:
-                ts = int(sys.argv[idx + 1])
-            except ValueError:
-                pass
-
-        print(f"\n[4/4] Training weight PPO ({ts:,} timesteps)...", flush=True)
-        trainer = WeightRLTrainer(
-            prices=prices, returns=returns, features=features,
-            ml_probs=pd.Series(0.5, index=features.index),
-            sma_200=sma_200, above_sma=above_sma, raw_momentum=raw_mom,
-            relative_strength=rel_strength, asset_volatilities=vols,
-            information_ratio=info_ratio, momentum_score=mom_score,
-            golden_cross=golden_cross_df, log_returns_30d=log_ret_30d, rsi_14=rsi_14,
-            optimizer=optimizer, config=config,
-            train_end_date="2020-12-31",
-            total_timesteps=ts,
-        )
-        model = trainer.train()
-
-        print("\nEvaluating...", flush=True)
-        eval_results = trainer.evaluate(n_episodes=5)
-        print(f"  Mean reward: {eval_results['mean_reward']:.3f}")
-        print(f"  Mean Sharpe: {eval_results['mean_sharpe']:.3f}")
-        print(f"  Final PV:    ${eval_results['final_portfolio_value']:,.0f}")
-    else:
-        print("\n[4/4] SKIPPED: pass --train to run training")
+    # Training is done by tools/rl_experiment.py, which keeps the fit,
+    # validation and test periods apart and writes every seed to its own
+    # folder. (The --train path that used to live here wrote straight into
+    # models/ with its own dates and a constant probability input.)
+    print("\n[4/4] To train: python tools/rl_experiment.py train --agent weight --seed 0 "
+          "--out runs/weight/seed_0")
 
     print("\n" + "=" * 70)
     print("Test complete.")

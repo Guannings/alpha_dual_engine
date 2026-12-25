@@ -65,6 +65,8 @@ OBS_FEATURE_NAMES = [
     'benchmark_ret_21d', 'excess_ret_21d',
 ]
 REGIME_TO_ACTION = {v: k for k, v in REGIME_MAP.items()}
+# Bumped when the environment's timing or inputs change (2: next-day returns).
+ENV_VERSION = 2
 
 
 # =============================================================================
@@ -292,6 +294,10 @@ class RegimeBacktestEnv(gym.Env):
         noise_sigma: float = 0.0,
         reward_function: Optional[RewardFunction] = None,
         lookback_days: int = 252,
+        start_date: Optional[str] = None,
+        phase: int = 0,
+        randomize_phase: bool = False,
+        seed: Optional[int] = None,
     ):
         super().__init__()
 
@@ -361,7 +367,18 @@ class RegimeBacktestEnv(gym.Env):
 
         # Pre-compute rebalance schedule
         self.rebalance_period = self.config.rebalance_period
+        # First decision day: after the lookback, and not before start_date.
+        # (Slicing the data to a start date instead would waste the first
+        # `lookback_days` rows of the window that is meant to be evaluated.)
         self.start_idx = self.lookback_days
+        if start_date is not None:
+            self.start_idx = max(self.start_idx, int(self.valid_dates.searchsorted(pd.Timestamp(start_date))))
+        # Which day of the rebalance cycle the episode starts on. Results move a
+        # lot with this alone, so training draws a new one every episode and
+        # evaluation averages over several.
+        self.phase = int(phase) % self.rebalance_period
+        self.randomize_phase = randomize_phase
+        self._rng = np.random.default_rng(seed)
         self._precompute_rebalance_schedule()
 
         # Reward function
@@ -386,9 +403,14 @@ class RegimeBacktestEnv(gym.Env):
         self._portfolio_values_history: List[float] = []
         self._benchmark_values_history: List[float] = []
 
+    def set_phase(self, phase: int) -> None:
+        """Move the whole rebalance cycle by `phase` trading days."""
+        self.phase = int(phase) % self.rebalance_period
+        self._precompute_rebalance_schedule()
+
     def _precompute_rebalance_schedule(self):
         self.rebalance_indices = []
-        idx = self.start_idx
+        idx = self.start_idx + self.phase
         while idx < len(self.valid_dates):
             self.rebalance_indices.append(idx)
             idx += self.rebalance_period
@@ -397,6 +419,8 @@ class RegimeBacktestEnv(gym.Env):
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
+        if self.randomize_phase:
+            self.set_phase(int(self._rng.integers(0, self.rebalance_period)))
         self._episode_step = 0
         self._portfolio_value = 100000.0
         self._benchmark_value = 100000.0
@@ -469,7 +493,12 @@ class RegimeBacktestEnv(gym.Env):
         window_port_returns = []
         window_bench_returns = []
 
-        for day_idx in range(rebal_idx, min(end_idx, len(self.valid_dates))):
+        # Weights chosen at the close of the rebalance day first earn the NEXT
+        # day's return, and keep earning through the next rebalance day itself
+        # (that day's return belongs to the weights held coming into it). The
+        # loop used to start at rebal_idx, i.e. the weights earned the return
+        # of the very day whose closing prices they were chosen from.
+        for day_idx in range(rebal_idx + 1, min(end_idx + 1, len(self.valid_dates))):
             day = self.valid_dates[day_idx]
             daily_ret = self.returns.loc[day][self.optimizer.assets].values
             daily_ret = np.nan_to_num(daily_ret, nan=0.0)
@@ -701,9 +730,21 @@ class RLTrainer:
         train_end_date: str = "2023-12-31",
         total_timesteps: int = 100_000,
         model_dir: str = MODEL_DIR,
+        seed: int = 0,
+        fit_end_date: str = "2021-12-31",
+        val_start_date: str = "2022-01-01",
     ):
         from alpha_engine import StrategyConfig
         self.config = config or StrategyConfig()
+        # Three periods that never overlap:
+        #   fit        up to fit_end_date         — the only data PPO trains on
+        #   validation val_start_date..train_end_date — picks the checkpoint
+        #   test       after train_end_date       — never seen here
+        # (Training used to run to 2022-12-31 while "validation" started on
+        # 2022-01-01, so the checkpoint was chosen partly on training data.)
+        self.fit_end_date = fit_end_date
+        self.val_start_date = val_start_date
+        self.seed = seed
         self.train_end_date = train_end_date
         self.total_timesteps = total_timesteps
         self.model_dir = model_dir
@@ -726,23 +767,17 @@ class RLTrainer:
         if train:
             return RegimeBacktestEnv(
                 **self._data_kwargs,
-                train_end_date='2022-12-31',
+                train_end_date=self.fit_end_date,
                 noise_sigma=0.02,
+                randomize_phase=True,
+                seed=self.seed,
             )
-        else:
-            val_kwargs = {}
-            val_start = pd.Timestamp('2022-01-01')
-            val_end = pd.Timestamp(self.train_end_date)
-            for key, val in self._data_kwargs.items():
-                if isinstance(val, (pd.DataFrame, pd.Series)):
-                    val_kwargs[key] = val[(val.index >= val_start) & (val.index <= val_end)]
-                else:
-                    val_kwargs[key] = val
-            return RegimeBacktestEnv(
-                **val_kwargs,
-                train_end_date=None,
-                noise_sigma=0.0,
-            )
+        return RegimeBacktestEnv(
+            **self._data_kwargs,
+            train_end_date=self.train_end_date,
+            start_date=self.val_start_date,
+            noise_sigma=0.0,
+        )
 
     def train(self) -> ActorCritic:
         """Run PPO training with MLX."""
@@ -759,7 +794,10 @@ class RLTrainer:
         n_epochs = 10
         eval_freq = max(self.total_timesteps // 20, 500)
 
-        logger.info(f"Starting MLX PPO training: {self.total_timesteps} timesteps, train_end={self.train_end_date}")
+        np.random.seed(self.seed)
+        mx.random.seed(self.seed)
+        logger.info(f"Starting MLX PPO training: {self.total_timesteps} timesteps, "
+                    f"fit to {self.fit_end_date}, validate to {self.train_end_date}, seed {self.seed}")
         print(f"Using MLX backend (Apple Silicon native)", flush=True)
 
         train_env = self._make_env(train=True)
@@ -898,10 +936,17 @@ class RLTrainer:
         logger.info(f"Training complete. {episode_count} episodes, {total_steps} timesteps.")
         return self.model
 
+    VAL_PHASE_STEP = 8
+
     def _run_eval(self, env: RegimeBacktestEnv, n_episodes: int = 3) -> float:
-        """Run deterministic evaluation episodes."""
+        """Deterministic validation reward, averaged over rebalance start days.
+
+        One pass over the validation window is only a handful of decisions and
+        its score depends heavily on which day the cycle happens to start, so
+        the same policy is scored at several start days and averaged."""
         rewards = []
-        for _ in range(n_episodes):
+        for phase in range(0, env.rebalance_period, self.VAL_PHASE_STEP):
+            env.set_phase(phase)
             obs, _ = env.reset()
             total_reward = 0.0
             done = False
@@ -921,7 +966,9 @@ class RLTrainer:
         import mlx.utils as mlx_utils
         mx.save_safetensors(weights_path, dict(mlx_utils.tree_flatten(self.model.parameters())))
         with open(config_path, 'w') as f:
-            json.dump({'obs_dim': 25, 'n_actions': 3, 'hidden': 64}, f)
+            json.dump({'obs_dim': 25, 'n_actions': 3, 'hidden': 64,
+                       'env_version': ENV_VERSION, 'seed': self.seed,
+                       'fit_end_date': self.fit_end_date, 'validation_end_date': self.train_end_date}, f)
         logger.info(f"Model saved to {path}")
 
     def evaluate(self, n_episodes: int = 5) -> Dict:
@@ -984,6 +1031,11 @@ def _load_mlx_model(path: str) -> ActorCritic:
             cfg = json.load(f)
     else:
         cfg = {'obs_dim': 25, 'n_actions': 3, 'hidden': 64}
+
+    if os.path.exists(weights_path) and cfg.get('env_version') != ENV_VERSION:
+        raise FileNotFoundError(
+            f"Regime model at {path} was trained under an older environment "
+            f"(version {cfg.get('env_version')}, need {ENV_VERSION}); retrain it.")
 
     model = ActorCritic(obs_dim=cfg['obs_dim'], n_actions=cfg['n_actions'], hidden=cfg['hidden'])
 
@@ -1342,41 +1394,13 @@ if __name__ == '__main__':
     print(f"     Final benchmark: ${train_env._benchmark_value:,.0f}")
     print(f"     Regime distribution: {regime_counts}")
 
-    # --- 5. PPO Training ---
-    if '--train' in sys.argv:
-        # Parse timesteps from args: --train or --train 50000
-        ts = 10_000
-        idx = sys.argv.index('--train')
-        if idx + 1 < len(sys.argv):
-            try:
-                ts = int(sys.argv[idx + 1])
-            except ValueError:
-                pass
-
-        print(f"\n[5/5] Training PPO with MLX ({ts:,} timesteps)...", flush=True)
-        trainer = RLTrainer(
-            prices=prices, returns=returns, features=features,
-            ml_probs=pd.Series(0.5, index=features.index),
-            sma_200=sma_200, above_sma=above_sma, raw_momentum=raw_mom,
-            relative_strength=rel_strength, asset_volatilities=vols,
-            information_ratio=info_ratio, momentum_score=mom_score,
-            golden_cross=golden_cross_df, log_returns_30d=log_ret_30d, rsi_14=rsi_14,
-            optimizer=optimizer, config=config,
-            train_end_date="2020-12-31",
-            total_timesteps=ts,
-        )
-        model = trainer.train()
-
-        print("\n   Evaluating trained model...", flush=True)
-        eval_results = trainer.evaluate(n_episodes=5)
-        print(f"   Mean reward:   {eval_results['mean_reward']:.3f} +/- {eval_results['std_reward']:.3f}")
-        print(f"   Mean Sharpe:   {eval_results['mean_sharpe']:.3f}")
-        print(f"   Regime dist:   {eval_results['regime_distribution']}")
-        print(f"   Final PV:      ${eval_results['final_portfolio_value']:,.0f}")
-        print(f"   Final BM:      ${eval_results['final_benchmark_value']:,.0f}")
-        print(f"   Training episodes logged: {len(trainer.reward_history)}")
-    else:
-        print("\n[5/5] SKIPPED: pass --train to run PPO training (e.g. --train 100000)")
+    # --- 5. Training ---
+    # Training is done by tools/rl_experiment.py, which keeps the fit,
+    # validation and test periods apart and writes every seed to its own
+    # folder. (The --train path that used to live here wrote straight into
+    # models/ with its own dates.)
+    print("\n[5/5] To train: python tools/rl_experiment.py train --agent regime --seed 0 "
+          "--out runs/regime/seed_0")
 
     print("\n" + "=" * 70)
     print("Test complete.")

@@ -1,1 +1,1 @@
-{"obs_dim": 103, "n_assets": 12, "hidden": 128}
+{"obs_dim": 103, "n_assets": 12, "hidden": 128, "env_version": 2, "seed": 6, "fit_end_date": "2021-12-31", "validation_end_date": "2023-12-31"}

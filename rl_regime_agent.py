@@ -1394,41 +1394,13 @@ if __name__ == '__main__':
     print(f"     Final benchmark: ${train_env._benchmark_value:,.0f}")
     print(f"     Regime distribution: {regime_counts}")
 
-    # --- 5. PPO Training ---
-    if '--train' in sys.argv:
-        # Parse timesteps from args: --train or --train 50000
-        ts = 10_000
-        idx = sys.argv.index('--train')
-        if idx + 1 < len(sys.argv):
-            try:
-                ts = int(sys.argv[idx + 1])
-            except ValueError:
-                pass
-
-        print(f"\n[5/5] Training PPO with MLX ({ts:,} timesteps)...", flush=True)
-        trainer = RLTrainer(
-            prices=prices, returns=returns, features=features,
-            ml_probs=pd.Series(0.5, index=features.index),
-            sma_200=sma_200, above_sma=above_sma, raw_momentum=raw_mom,
-            relative_strength=rel_strength, asset_volatilities=vols,
-            information_ratio=info_ratio, momentum_score=mom_score,
-            golden_cross=golden_cross_df, log_returns_30d=log_ret_30d, rsi_14=rsi_14,
-            optimizer=optimizer, config=config,
-            train_end_date="2020-12-31",
-            total_timesteps=ts,
-        )
-        model = trainer.train()
-
-        print("\n   Evaluating trained model...", flush=True)
-        eval_results = trainer.evaluate(n_episodes=5)
-        print(f"   Mean reward:   {eval_results['mean_reward']:.3f} +/- {eval_results['std_reward']:.3f}")
-        print(f"   Mean Sharpe:   {eval_results['mean_sharpe']:.3f}")
-        print(f"   Regime dist:   {eval_results['regime_distribution']}")
-        print(f"   Final PV:      ${eval_results['final_portfolio_value']:,.0f}")
-        print(f"   Final BM:      ${eval_results['final_benchmark_value']:,.0f}")
-        print(f"   Training episodes logged: {len(trainer.reward_history)}")
-    else:
-        print("\n[5/5] SKIPPED: pass --train to run PPO training (e.g. --train 100000)")
+    # --- 5. Training ---
+    # Training is done by tools/rl_experiment.py, which keeps the fit,
+    # validation and test periods apart and writes every seed to its own
+    # folder. (The --train path that used to live here wrote straight into
+    # models/ with its own dates.)
+    print("\n[5/5] To train: python tools/rl_experiment.py train --agent regime --seed 0 "
+          "--out runs/regime/seed_0")
 
     print("\n" + "=" * 70)
     print("Test complete.")

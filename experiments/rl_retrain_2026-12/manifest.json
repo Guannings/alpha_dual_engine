@@ -1,0 +1,118 @@
+{
+  "run_date": "2026-12-25",
+  "protocol_commit": "89c96b5 (decision rules committed 2026-12-25 16:36 +0800, before the first training run)",
+  "data": {
+    "source": "yfinance, auto-adjusted",
+    "first_day": "2010-01-04",
+    "last_day": "2026-12-23",
+    "rows": 5665,
+    "snapshot_sha256": "09b1ebfe8b9decca20e277c6251312929877211fc1bf1d80575566269d76fdbe",
+    "note": "the snapshot itself is not committed; rebuild one with `tools/rl_experiment.py snapshot`"
+  },
+  "periods": {
+    "fit_end": "2021-12-31",
+    "validation": [
+      "2022-01-01",
+      "2023-12-31"
+    ],
+    "test": [
+      "2024-01-01",
+      "2026-12-23"
+    ],
+    "first_backtest_day_by_start_offset": {
+      "0": "2016-10-17",
+      "8": "2016-10-27",
+      "16": "2016-11-08",
+      "24": "2016-11-18",
+      "32": "2016-12-01",
+      "40": "2016-12-13",
+      "48": "2016-12-23",
+      "56": "2017-01-06",
+      "64": "2017-01-19",
+      "72": "2017-01-31"
+    }
+  },
+  "runs": {
+    "weight": {
+      "seeds": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "timesteps": 200000,
+      "seconds_per_run": [
+        2238.8,
+        2237.3,
+        2233.1,
+        2250.5,
+        2246.7,
+        2230.6,
+        2243.9,
+        2241.2
+      ]
+    },
+    "regime": {
+      "seeds": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "timesteps": 100000,
+      "seconds_per_run": [
+        3156.7,
+        3234.4,
+        3186.9,
+        3324.8,
+        3332.2,
+        3375.6
+      ]
+    }
+  },
+  "evaluation": {
+    "rebalance_start_offsets": [
+      0,
+      8,
+      16,
+      24,
+      32,
+      40,
+      48,
+      56,
+      64,
+      72
+    ],
+    "untrained_networks": 5,
+    "scored_checkpoint": "best_model (kept on validation reward during training)"
+  },
+  "selected_for_models_dir": {
+    "weight": "seed_6",
+    "regime": "seed_1",
+    "rule": "highest validation Sharpe, mean over start days"
+  },
+  "decision": "null: neither agent met decision rule 2 on the test window; RL stays off by default",
+  "software": {
+    "python": "3.13.11",
+    "mlx": "0.30.5",
+    "numpy": "2.3.5",
+    "pandas": "2.2.3",
+    "xgboost": "3.2.0",
+    "scipy": "1.17.0",
+    "scikit-learn": "1.8.0",
+    "gymnasium": "1.2.3"
+  },
+  "hardware": "14-core Apple Silicon Mac, 14 training processes in parallel, one math thread each",
+  "files": {
+    "results.json": "every policy x start day x window from `rl_experiment.py evaluate`",
+    "evaluate.log": "the report that command printed",
+    "checkpoint_sweep.csv": "same evaluation for later checkpoints of each run (made after the result was known; not part of the decision)",
+    "training_curves.csv": "training and validation reward at each evaluation point of every run"
+  }
+}

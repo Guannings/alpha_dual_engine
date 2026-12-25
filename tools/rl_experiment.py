@@ -139,10 +139,17 @@ def evaluate(args):
     probs = ae.AdaptiveRegimeClassifier(cfg).walk_forward_train(features, returns['SPY'])
     half = pd.Series(0.5, index=features.index)
     rf = cfg.risk_free_rate
-    windows = {'validation': (pd.Timestamp(args.val_start), pd.Timestamp(args.val_end)),
+    # 'fit' and 'full' are descriptive only: they contain the years the agents
+    # trained on. The decision rules above read 'validation' and 'test'.
+    windows = {'fit': (features.index[0], pd.Timestamp(args.fit_end)),
+               'validation': (pd.Timestamp(args.val_start), pd.Timestamp(args.val_end)),
                'test': (pd.Timestamp(args.val_end) + pd.Timedelta(days=1), features.index[-1]),
                'full': (features.index[0], features.index[-1])}
     offsets = list(range(0, cfg.rebalance_period, args.phase_step))
+    # First day of the rule-based run at each start day. The regime agent runs
+    # on a constant probability, so its backtest can start years earlier; every
+    # policy is cut to the rule-based run's dates so windows cover the same days.
+    first_day = {}
 
     def backtest(make_classifier, ml_probs, offset):
         optimizer = ae.AlphaDominatorOptimizer(dm.all_tickers, categories, cfg)
@@ -158,6 +165,7 @@ def evaluate(args):
                          kw['information_ratio'], kw['momentum_score'], kw['golden_cross'],
                          kw['log_returns_30d'], kw['rsi_14'], classifier, optimizer,
                          start_offset=offset)
+        res = res[res.index >= first_day.setdefault(offset, res.index[0])]
         out = {}
         for name, (lo, hi) in windows.items():
             part = res[(res.index >= lo) & (res.index <= hi)]
@@ -182,7 +190,7 @@ def evaluate(args):
     from rl_weight_agent import HierarchicalRLController
     from rl_regime_agent import RLRegimeClassifier
     for d in sorted(glob.glob(os.path.join(args.runs, 'weight', 'seed_*'))):
-        best = os.path.join(d, 'best_model')
+        best = os.path.join(d, args.checkpoint)
         if os.path.exists(best + '.safetensors'):
             run_policy('rl-weight', os.path.basename(d),
                        lambda best=best: HierarchicalRLController(config=cfg, weight_model_path=best), probs)
@@ -192,7 +200,7 @@ def evaluate(args):
         run_policy('untrained-weight', f'net_{k}',
                    lambda best=best: HierarchicalRLController(config=cfg, weight_model_path=best), probs)
     for d in sorted(glob.glob(os.path.join(args.runs, 'regime', 'seed_*'))):
-        best = os.path.join(d, 'best_model')
+        best = os.path.join(d, args.checkpoint)
         if os.path.exists(best + '.safetensors'):
             run_policy('rl-regime', os.path.basename(d),
                        lambda best=best: RLRegimeClassifier(model_path=best, config=cfg), half)
@@ -200,15 +208,17 @@ def evaluate(args):
     df = pd.DataFrame(rows)
     with open(args.out, 'w') as f:
         json.dump({'offsets': offsets, 'windows': {k: [str(a.date()), str(b.date())] for k, (a, b) in windows.items()},
+                   'first_day': {str(k): str(v.date()) for k, v in first_day.items()},
                    'rows': rows}, f)
     # one number per policy and window: the mean over rebalance start days
     per = df.groupby(['kind', 'name', 'window'])[['sharpe', 'cagr', 'max_dd', 'spy_sharpe', 'spy_cagr']].mean().reset_index()
     print(f"\nrebalance start days averaged over: {offsets}")
-    for window in ('validation', 'test', 'full'):
+    for window in ('fit', 'validation', 'test', 'full'):
         w = per[per.window == window]
         if w.empty:
             continue
         lo, hi = windows[window]
+        lo = max(lo, first_day[offsets[0]])
         rule = w[w.kind == 'rule'].iloc[0]
         print(f"\n=== {window}: {lo.date()} .. {hi.date()}   (SPY Sharpe {rule.spy_sharpe:.2f}, CAGR {rule.spy_cagr:.1%})")
         print(f"  rule-based optimiser      Sharpe {rule.sharpe:5.2f}  CAGR {rule.cagr:6.1%}  maxDD {rule.max_dd:6.1%}")
@@ -243,6 +253,9 @@ def main():
     e = sub.add_parser('evaluate')
     e.add_argument('--runs', required=True); e.add_argument('--out', required=True)
     e.add_argument('--phase-step', type=int, default=8); e.add_argument('--random-nets', type=int, default=5)
+    e.add_argument('--checkpoint', default='best_model',
+                   help="which saved model of each seed to score. The decision rules use best_model; "
+                        "final_model or checkpoint_90k are for looking at what more training does")
     for q in (t, e):
         q.add_argument('--snapshot', default=None); q.add_argument('--end', default=None)
         q.add_argument('--fit-end', default=FIT_END); q.add_argument('--val-start', default=VAL_START)

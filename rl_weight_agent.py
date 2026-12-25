@@ -1803,36 +1803,12 @@ if __name__ == '__main__':
     print(f"\n   Steps: {step_count}, Total reward: {total_reward:.3f}")
     print(f"   Final PV: ${env._portfolio_value:,.0f}")
 
-    if '--train' in sys.argv:
-        ts = 50_000
-        idx = sys.argv.index('--train')
-        if idx + 1 < len(sys.argv):
-            try:
-                ts = int(sys.argv[idx + 1])
-            except ValueError:
-                pass
-
-        print(f"\n[4/4] Training weight PPO ({ts:,} timesteps)...", flush=True)
-        trainer = WeightRLTrainer(
-            prices=prices, returns=returns, features=features,
-            ml_probs=pd.Series(0.5, index=features.index),
-            sma_200=sma_200, above_sma=above_sma, raw_momentum=raw_mom,
-            relative_strength=rel_strength, asset_volatilities=vols,
-            information_ratio=info_ratio, momentum_score=mom_score,
-            golden_cross=golden_cross_df, log_returns_30d=log_ret_30d, rsi_14=rsi_14,
-            optimizer=optimizer, config=config,
-            train_end_date="2020-12-31",
-            total_timesteps=ts,
-        )
-        model = trainer.train()
-
-        print("\nEvaluating...", flush=True)
-        eval_results = trainer.evaluate(n_episodes=5)
-        print(f"  Mean reward: {eval_results['mean_reward']:.3f}")
-        print(f"  Mean Sharpe: {eval_results['mean_sharpe']:.3f}")
-        print(f"  Final PV:    ${eval_results['final_portfolio_value']:,.0f}")
-    else:
-        print("\n[4/4] SKIPPED: pass --train to run training")
+    # Training is done by tools/rl_experiment.py, which keeps the fit,
+    # validation and test periods apart and writes every seed to its own
+    # folder. (The --train path that used to live here wrote straight into
+    # models/ with its own dates and a constant probability input.)
+    print("\n[4/4] To train: python tools/rl_experiment.py train --agent weight --seed 0 "
+          "--out runs/weight/seed_0")
 
     print("\n" + "=" * 70)
     print("Test complete.")

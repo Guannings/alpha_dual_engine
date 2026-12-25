@@ -15,7 +15,7 @@ There are two ways to run this project. Pick the one that fits you:
 - **[Option A — With Docker](#option-a--with-docker)** (recommended): fully containerized, no Python setup, guaranteed reproducibility.
 - **[Option B — Without Docker](#option-b--without-docker)**: run directly with your own Python — fastest for quick iteration.
 
-> **Which file is the app?** The dashboard is **`alpha_engine.py`** — the ⚙️ live strategy runner with configurable sliders and the Monte Carlo stress test. This is what both options launch. (For comparing saved RL training checkpoints from the command line, see `eval_checkpoints.py`.)
+> **Which file is the app?** The dashboard is **`alpha_engine.py`** — the ⚙️ live strategy runner with configurable sliders and the Monte Carlo stress test. This is what both options launch. (To retrain or evaluate the RL agents from the command line, see `tools/rl_experiment.py`.)
 
 ---
 
@@ -170,6 +170,36 @@ The author assumes no responsibility for hardware failure, system instability, o
 **THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.**
 
 **BY USING THIS SOFTWARE, YOU AGREE TO ASSUME ALL RISKS ASSOCIATED WITH YOUR INVESTMENT DECISIONS AND HARDWARE USAGE, RELEASING THE AUTHOR (PARVAUX) FROM ANY LIABILITY REGARDING YOUR FINANCIAL OUTCOMES OR SYSTEM INTEGRITY.**
+
+====================================================================================
+# **Corrections (December 2026)**
+
+An audit of this repository found four defects in the backtest. They are fixed, and the performance figures this README used to quote no longer stand.
+
+| Defect | What it did |
+|:---|:---|
+| Same-day look-ahead | Weights chosen from a day's closing prices also earned that day's return. |
+| Mixed calendar | Prices had 252 rows a year until Bitcoin entered the data (2014) and 365 after. Every "N-day" window and the annualisation therefore meant something other than what was written. |
+| Deleted days | A rebalance turned down by the turnover gate removed the whole day from the equity curve (34 days over 2016–2026). |
+| Row-count annualisation | CAGR and volatility divided the row count by 252. SPY was being reported at 10.0% a year over a period in which it returned 14.7%. |
+
+Both reinforcement-learning environments had the same same-day timing error, and the RL model that shipped had been selected by its score on the test period. The agents were retrained under a protocol fixed in advance. On the held-out years 2024–2026 neither beat the rule-based strategy (Sharpe 0.55 for the weight agent and 0.58 for the regime agent, against 0.65), so both RL modes are now labelled experimental and stay off by default. The details are in Section IX, Hierarchical Reinforcement Learning System, below.
+
+**What the rule-based strategy does after the fixes** (backtest 2016-10 to 2026-12-23, data as of 2026-12-24):
+
+| | CAGR | Sharpe | Max drawdown |
+|:---|:---:|:---:|:---:|
+| Strategy, average over 10 rebalance start days | 25.7% | 0.84 | −42.2% |
+| Strategy, range over those start days | 17.1% to 30.6% | 0.54 to 1.01 | −46.9% to −37.4% |
+| SPY, same window | 14.5% | 0.58 | −33.7% |
+
+How to read that table:
+
+* **One backtest is one draw.** The strategy rebalances every 79 trading days. Starting that cycle a few days earlier or later is the same strategy, yet the Sharpe ratio moves between 0.54 and 1.01. The dashboard's default start day gives 0.60, one of the weakest. `python tools/rebalance_phase_study.py` prints every start day.
+* **It is in-sample.** The parameters and the asset universe were chosen with this same history in view, so none of this is evidence about the future.
+* **It takes more risk than SPY.** Higher return, deeper drawdowns.
+
+For comparison, on the same data the old code printed a Sharpe of 0.81, and 1.11 once its own output was annualised correctly. Most of the difference comes from the calendar fix, which makes every window about 45% longer in real time than it used to be; the same-day look-ahead was worth about 0.06 of Sharpe.
 
 ====================================================================================
 # **Alpha Dual Engine v154.6: The Framework**
@@ -371,9 +401,9 @@ g. **equity_risk_premium** = 1/(SPY/SPY 252-day SMA) - risk-free rate. This is a
 
 The get_aligned_data method ensures the backtest is honest.
 
-a. The Lag: It strictly uses data up to the close of T-1 (yesterday) to make decisions for T (today).
+a. The Lag: Signals are read at the close of day T. Any trade is made at that close and first earns the return of T+1; day T's own return belongs to the weights held coming into it. (Until December 2026 the code did not do this — see [Corrections](#corrections-december-2026).)
 
-b. The NaN Handler: It forward-fills missing data (common in Crypto vs. Stock weekends) to prevent the optimizer from crashing due to misalignment.
+b. One Calendar: Crypto trades every day and ETFs do not. Prices are forward-filled and then restricted to the days SPY traded, so a weekend move in crypto shows up in Monday's return and every window in the model counts trading days.
 
 
 **III. Regime Intelligence (AdaptiveRegimeClassifier)**
@@ -424,7 +454,11 @@ To trigger a RISK_ON signal in the absence of a Macro Override, BOTH models must
 
 This dual-model consensus acts as a confirmation filter: the gradient-boosted model (XGBoost) captures complex nonlinear patterns, while the shallow Decision Tree provides a conservative baseline. Both must independently produce a bull probability exceeding 55% for the system to enter RISK_ON. This "default to safety" design ensures the system only takes risk when two structurally different models agree that the statistical edge is significant.
 
+> **As coded:** the probability the strategy trades on is the average of the two models' probabilities. The both-must-agree rule is used only to score the classifier's accuracy.
+
 **3. The "Anxiety" & "Panic" States**
+
+> **Not in the current code.** This subsection describes an earlier version. The regime rule today is simpler: SPY above its 200-day SMA means RISK_ON; below it, the classifier's probability picks RISK_REDUCED (above 55%) or DEFENSIVE. VIX is an input to the classifier but no longer changes the regime by itself.
 
 The classifier doesn't just look at price; it monitors market psychology via the VIX (Volatility Index).
 To ensure the system remains career-relevant in 2026 and beyond, the classifier uses an Adaptive Walk-Forward Training loop.
@@ -444,6 +478,8 @@ Because black-box models are unacceptable in institutional advisory, the classif
 SHAP decomposes each prediction into per-feature contributions. For example, if the model outputs a 60% bull probability, SHAP attributes the marginal contribution of each input: trend_score may contribute +15%, while vol_momentum contributes -8% and TLT_momentum contributes -3%. The methodology is grounded in **Shapley Values** from cooperative game theory (Nobel Prize in Economics, 2012), which provides a mathematically unique, fair allocation of credit among interacting variables. Each of the 7 input features receives exactly the contribution it deserves — no more, no less.
 
 **5. The "Regime Shield" (Rate Shock Guard)**
+
+> **Not in the current code.** The regime rule no longer has a rate-shock guard. The "equity risk premium" feature it relied on (SPY's one-year SMA divided by its price, minus the risk-free rate) is always positive, so the guard as written could never have fired.
 
 A special logic block designed for the 2022 bear market scenario, where stocks and bonds fell together.
 
@@ -539,15 +575,15 @@ The optimizer changes its personality based on the Regime:
 
 **V. Execution Logic (BacktestEngine)**
 
-The BacktestEngine is the "Reality Simulator" of the strategy. It moves beyond theoretical signal generation and optimization to model the messy mechanics of actual trading—slippage, transaction costs, and time. It is responsible for stepping through the 15-year history day-by-day and enforcing the strict execution rules that protect net returns.
+The BacktestEngine is the "Reality Simulator" of the strategy. It moves beyond theoretical signal generation and optimization to model the messy mechanics of actual trading—slippage, transaction costs, and time. It is responsible for stepping through the history day-by-day and enforcing the strict execution rules that protect net returns.
 
 **1. The Simulation Loop**
 
-This is the core heartbeat of the backtester. It iterates through every trading day from 2010 to the present.
+This is the core heartbeat of the backtester. It iterates through every trading day from late 2016 to the present: the data starts in 2010, but the first five years train the classifier and the following year fills the lookback window, which leaves about ten years of backtest.
 
 a. Temporal Integrity:
 
-At every step, the engine strictly uses data available up to that specific date (current_date). This prevents "look-ahead bias"—the most common sin in quantitative finance where a model accidentally peeks at tomorrow's prices to make today's decision.
+At every step, the engine uses data available up to that day's close (current_date), and the weights those signals produce earn returns only from the following day. This prevents "look-ahead bias"—the most common sin in quantitative finance where a model accidentally peeks at tomorrow's prices to make today's decision.
 
 b. Regime Detection:
 
@@ -620,7 +656,7 @@ c. Drawdown Analysis: A log of the deepest "pain points" to ensure the strategy 
 
 **VI. Backtest Execution & Performance Analytics**
 
-The Backtest Execution & Performance Analytics (BacktestEngine) is the final investigative layer of the strategy, providing a rigorous, out-of-sample validation of the system's decision-making integrity over a 15-year historical horizon. This engine does not merely calculate returns; it audit-trails every regime shift, rebalance decision, and transaction cost to ensure the strategy's theoretical edge translates into robust framework performance.
+The Backtest Execution & Performance Analytics (BacktestEngine) is the final investigative layer of the strategy, providing a day-by-day simulation of the system's decisions over roughly a ten-year backtest. It is an in-sample backtest: the parameters and the asset universe were chosen with this same history in view. This engine does not merely calculate returns; it audit-trails every regime shift, rebalance decision, and transaction cost to ensure the strategy's theoretical edge translates into robust framework performance.
 
 It is designed to answer three questions:
 
@@ -814,37 +850,41 @@ Log Console: The dashboard pipes Python's logging output to the screen. Users ca
 
 **IX. Hierarchical Reinforcement Learning System**
 
-The Alpha Dual Engine now includes an optional **Hierarchical RL** system that replaces the rule-based regime classifier and scipy optimizer with two trained neural networks operating in a principal-agent hierarchy. This system can be toggled on/off via the Streamlit sidebar checkbox.
+The Alpha Dual Engine includes two optional reinforcement-learning (RL) modes, switched on from the Streamlit sidebar. **Both are experiments and are off by default.** When the agents were retrained in December 2026 under a protocol fixed before training, neither improved on the rule-based strategy over the held-out years. The protocol and the numbers are in subsection 5.
 
-**1. Architecture: Two-Level PPO Hierarchy**
+**1. Architecture: Two PPO Agents**
 
-The system operates as a principal-agent hierarchy. The high-level **Regime Agent** selects the macro strategy (RISK_ON / RISK_REDUCED / DEFENSIVE) based on market conditions. The low-level **Weight Agent** then allocates portfolio weights conditioned on that regime decision. Both agents are trained using **Proximal Policy Optimization (PPO)** — an on-policy actor-critic algorithm that stabilizes learning by clipping policy updates to prevent catastrophic forgetting. The full mathematical derivation of PPO is provided in [Appendix Section E](https://github.com/Guannings/alpha_dual_engine/wiki/Mathematical-Foundations#e-proximal-policy-optimization-ppo--the-complete-math).
+There are two agents. Both are trained using **Proximal Policy Optimization (PPO)** — an on-policy actor-critic algorithm that stabilizes learning by clipping policy updates to prevent catastrophic forgetting. The full mathematical derivation of PPO is provided in [Appendix Section E](https://github.com/Guannings/alpha_dual_engine/wiki/Mathematical-Foundations#e-proximal-policy-optimization-ppo--the-complete-math).
 
 **Key terminology:**
 - **PPO (Proximal Policy Optimization):** "Policy" refers to the agent's decision-making function. "Proximal" constrains how much the policy can change per update, ensuring stable convergence.
 - **MLP (Multi-Layer Perceptron):** A feedforward neural network. "2x64" denotes 2 hidden layers with 64 neurons each — inputs are transformed through successive nonlinear layers to produce action outputs.
 - **Actor-Critic:** A dual-network architecture where the **Actor** (policy network) selects actions and the **Critic** (value network) estimates expected future reward. The critic's value estimates guide the actor's learning by providing a baseline for advantage computation.
 
-a. **High-Level Regime Agent** (`rl_regime_agent.py`)
+a. **Regime Agent** (`rl_regime_agent.py`) — the "Use RL Agent" option
 
-* Architecture: 2x64 MLP Actor-Critic trained with Proximal Policy Optimization (PPO)
+* Architecture: 2x64 MLP Actor-Critic trained with Proximal Policy Optimization (PPO), 6,084 parameters
 * Backend: MLX (Apple-designed ML framework; inference runs on the CPU backend on all platforms — no CUDA dependency, requires Python 3.10+)
-* Input: 7-dimensional macro feature vector (VIX, SPY momentum, trend score, ML probability, drawdown, vol momentum, equity risk premium)
+* Input: 25-dimensional observation — 7 macro features (realized volatility, volatility momentum, equity risk premium, trend score, 21-day momentum, QQQ vs SPY, TLT momentum), 6 portfolio-state features, 7 cross-asset summaries and 5 recent-performance features
 * Output: Discrete action space — RISK_ON / RISK_REDUCED / DEFENSIVE
-* Training: `python train_100k.py` (100K timestep PPO on historical regime labels)
+* In use: the agent picks the regime; the SLSQP optimizer still picks the weights.
 
-b. **Low-Level Weight Agent** (`rl_weight_agent.py`)
+b. **Weight Agent** (`rl_weight_agent.py`) — the "Use Hierarchical RL" option
 
-* Architecture: 2x128 MLP Continuous Actor-Critic
+* Architecture: 2x128 MLP Continuous Actor-Critic, 31,513 parameters
 * Input: 103-dimensional observation vector (per-asset momentum, volatility, SMA signals, RSI, information ratio, golden cross, current weights, regime encoding, portfolio state)
 * Output: 12-dimensional continuous softmax (portfolio weight for each asset)
-* Training: `python train_weight_agent.py` (300K timestep PPO with Differential Sharpe Reward)
+* In use: the regime comes from the same rule as the baseline (SPY above its 200-day SMA means RISK_ON; below it, the classifier's probability picks RISK_REDUCED or DEFENSIVE), and the agent replaces the optimizer.
+
+> **As coded:** despite its name, the hierarchical mode does not chain the two agents. The trained regime agent is bypassed there (see Author's Design Decisions), so "hierarchical" means *rule-based regime, learned weights*.
 
 The **softmax** function e^xᵢ / Σⱼ e^xⱼ maps the network's raw outputs to a valid probability distribution summing to 1. For example, raw outputs [2.0, 1.0, 0.5, ...] become approximately [0.45, 0.22, 0.12, ...] — directly interpretable as portfolio weights.
 
-**2. Soft Constraint Training**
+Both agents are trained and scored with one tool, `tools/rl_experiment.py` (subsection 5).
 
-Unlike traditional constrained optimization where rules are imposed post-hoc, the weight agent learns from **quadratic soft-constraint penalties** during training. It experiences the cost of violating portfolio rules (concentration limits, gold cap, crypto bounds, growth anchor floor, ineligible asset penalties) as negative reward signals, allowing it to internalize the rules rather than having decisions overwritten.
+**2. Constraints and Reward**
+
+The weight agent's raw output never reaches the portfolio directly. In training and at inference it first passes through a **hard constraint layer** (eligibility, per-asset cap, gold and crypto bounds). On top of that, the training reward subtracts **quadratic penalties** for any violation that is left, and adds a small entropy bonus for diversification.
 
 The penalty is **quadratic** in the violation magnitude (see [Appendix Section E](https://github.com/Guannings/alpha_dual_engine/wiki/Mathematical-Foundations#e-proximal-policy-optimization-ppo--the-complete-math) for the full PPO math): a 1% overshoot incurs a penalty of (0.01)² = 0.0001, while a 20% overshoot incurs (0.20)² = 0.04 — a 400x increase. This convex penalty structure ensures the agent strongly avoids large violations while tolerating minor boundary-pushing. The **Scale** column in the table below is a multiplier on the base penalty — higher values indicate constraints the system prioritizes more aggressively.
 
@@ -857,25 +897,25 @@ The penalty is **quadratic** in the violation magnitude (see [Appendix Section E
 | Ineligible equities (below SMA) | 4.0 | 0% | Enforces trend-following discipline |
 | Growth anchor floor (RISK_ON) | 3.0 | 40% | Maintains acceleration alpha core |
 
-**3. Overfitting Prevention**
+> **As coded:** an earlier version of this section said the agent learns the rules from these penalties *instead of* having its decisions overwritten. In the code the hard layer runs first, in training too, so the penalties are computed on weights that already comply with most of the rules. In the December 2026 runs they averaged about 0.03 per decision against a reward range of ±5. The constraint layer does the work, not the penalties.
 
-The training pipeline includes multiple anti-overfitting mechanisms, validated through systematic checkpoint evaluation:
+The reward itself, for one rebalance window, is the portfolio's return minus SPY's, divided by the portfolio's annualized volatility, with a penalty once the drawdown passes 15%. The weight agent's reward also subtracts a charge for turnover and, in RISK_ON, adds a bonus for agreeing with momentum-proportional weights.
 
-a. **Reward Clipping** [-3, +3]: Prevents the agent from exploiting training-specific return patterns by bounding the reward signal.
+**3. Training Setup**
 
-Daily rewards are capped to the range [-3, +3]. Without clipping, extreme market events (e.g., a crash producing a reward of -50) would disproportionately dominate the gradient signal, biasing the agent toward excessive risk aversion. Clipping ensures that no single observation dominates the learning process.
+a. **Three periods that never overlap.** *Fit:* data to 2021-12-31, the only data PPO trains on. *Validation:* 2022–2023, used to decide which checkpoint of a run is kept. *Test:* 2024 onward, never seen during training.
 
-b. **Observation Noise** (σ = 0.10): Gaussian noise injected into training observations to improve generalization to unseen market conditions.
+b. **Random rebalance start day.** Every training episode starts its 79-day rebalance cycle on a different day, and validation scores each checkpoint at ten start days. A single start day is one draw (see [Corrections](#corrections-december-2026)).
 
-Adding ±10% Gaussian noise (see [Appendix Section E](https://github.com/Guannings/alpha_dual_engine/wiki/Mathematical-Foundations#e-proximal-policy-optimization-ppo--the-complete-math) for the Gaussian policy derivation) to observations during training forces the agent to learn robust policies that generalize across noisy inputs rather than memorizing exact historical values (e.g., "VIX was 22.3 on March 5, 2020"). This is a standard regularization technique — the agent must learn transferable patterns, not overfit to specific data points.
+c. **Reward clipping.** The window reward is clipped to [-3, +3], and the total reward for one decision, after penalties and bonuses, to [-5, +5], so one extreme window cannot dominate the gradient.
 
-c. **Learning Rate Decay**: Linear decay to 20% of initial LR by end of training, reducing late-stage memorization.
+d. **Observation noise.** Gaussian noise (σ = 0.05 for the weight agent, 0.02 for the regime agent) is added to training observations.
 
-The learning rate controls the magnitude of parameter updates per training step. Starting at a higher value enables rapid initial convergence, while linearly decaying to 20% of the initial rate reduces late-stage parameter oscillation. This prevents large updates near the end of training from overwriting well-learned early patterns — a common cause of overfitting in RL.
+e. **Learning-rate decay.** The weight agent's learning rate falls linearly to half its initial value; the regime agent's is constant.
 
-d. **Checkpoint Evaluation** (`eval_checkpoints.py`): Periodic model snapshots are saved and evaluated on the full backtest to identify the optimal early-stopping point.
+f. **Seeds.** Every run is seeded and several seeds are trained (8 for the weight agent, 6 for the regime agent), because one training run is also one draw.
 
-e. **Key Finding**: The best model (checkpoint at 50K steps) was found through systematic evaluation of 11 checkpoints. More training consistently degraded out-of-sample performance — the 50K model achieves **negative Sharpe decay** (OOS Sharpe 1.060 > IS Sharpe 0.985), proving genuine generalization.
+None of this prevented overfitting. In every weight-agent run the training reward rose steadily (from about −1.6 to +3.3) while the validation reward fell (from about −2.5 to −5.5).
 
 **4. Inference Pipeline**
 
@@ -889,139 +929,164 @@ c. **Growth Anchor Floor**: Ensures >= 40% in eligible growth anchors (SMH/XBI/T
 
 d. **Lazy Drift Gate**: Suppresses micro-rebalances below a per-asset threshold
 
-**5. Ablation Test: Proving the RL Agent's Value**
+**5. December 2026 Retraining: Protocol and Result**
 
-To verify the RL agent contributes meaningfully beyond the constraint layer, a rigorous ablation test replaces the trained model with naive alternatives while keeping all other components identical:
+*Why it was redone.* The first RL build, and the results this section used to report, had five problems:
 
-| Model | Sharpe | CAGR | OOS Sharpe | Max DD |
+| Problem | Effect |
+|:---|:---|
+| Same-day look-ahead in both training environments | Weights earned the return of the day they were chosen on. |
+| The model was chosen on the test period | Eleven checkpoints were compared on the full backtest, post-2024 years included, and the best one was published. Its "out-of-sample Sharpe 1.060" was a selected maximum, not a test. |
+| Validation overlapped training | Training ran to 2022-12-31 and "validation" started on 2022-01-01. |
+| Training inputs differed from use | The weight agent trained on a regime from a frozen RL model and a constant probability, but was used with the rule-based regime and the classifier's real probability. |
+| Exploration scale never trained | `log_std` was stored under a name MLX leaves out of the parameters, so it was neither trained nor saved. |
+
+*Protocol*, written into `tools/rl_experiment.py` and committed before the first training run:
+
+* One data snapshot, 2010-01-04 to 2026-12-23, used by every run.
+* Fit to 2021-12-31. Checkpoint chosen on 2022–2023. Test window 2024-01-01 to 2026-12-23.
+* 8 seeds of the weight agent (200,000 steps each) and 6 of the regime agent (100,000 steps each).
+* Every policy is scored through the same `BacktestEngine` the dashboard uses, at 10 rebalance start days.
+* Two baselines: the rule-based strategy, and five untrained networks pushed through the same pipeline as the weight agent.
+* Decision rule: "the RL agent adds value" may be claimed only if, on the test window, the trained agents' mean Sharpe is above both baselines **and** more than half of the seeds beat the rule-based strategy. Otherwise the result is reported as a null and RL stays off by default.
+
+*Result.* Sharpe ratio, mean over seeds and the 10 start days:
+
+| | Fit window, 2016-10 to 2021 (in-sample) | Validation, 2022–2023 | **Test, 2024 to 2026-12-23** | Seeds ahead of the rules on test |
 |:---|:---:|:---:|:---:|:---:|
-| **RL Agent (trained)** | **0.992** | **21.67%** | **1.061** | -40.68% |
-| Random + constraints | 0.761 | 17.27% | 0.456 | -45.46% |
-| Equal (1/N) + constraints | 0.832 | 18.38% | 0.876 | -35.84% |
-| Baseline (rule-based) | 0.986 | 22.17% | 0.922 | -34.40% |
+| Rule-based strategy | 1.42 | −0.41 | **0.65** | — |
+| Weight agent (hierarchical mode) | 1.77 | −0.59 | **0.55** | 1 of 8 |
+| Regime agent | 1.48 | −0.53 | **0.58** | 1 of 6 |
+| Untrained networks, same pipeline | 1.56 | −0.58 | **0.50** | 0 of 5 |
+| SPY | 0.77 | −0.14 | **0.82** | |
 
-The trained RL agent adds **+0.231 Sharpe** over random weights with the same constraints, and **+0.605 OOS Sharpe** — proving the learned policy drives real alpha, not the constraint scaffolding. This ablation test is available interactively in the Streamlit dashboard under the RL Diagnostics tab.
+The test window in more detail:
 
-**6. Out-of-Sample Performance Summary**
+| | CAGR | Sharpe (range over seeds) | Max drawdown |
+|:---|:---:|:---:|:---:|
+| Rule-based strategy | 20.9% | 0.65 | −28.0% |
+| Weight agent | 16.4% | 0.55 (0.50 to 0.68) | −23.7% |
+| Regime agent | 18.9% | 0.58 (0.45 to 0.70) | −27.3% |
+| Untrained networks | 14.3% | 0.50 (0.45 to 0.54) | −22.5% |
+| SPY | 17.4% | 0.82 | −18.8% |
 
-All metrics evaluated with training cutoff at 2024-01-01:
+**Verdict: null.** Neither agent met the decision rule, so both RL modes stay off by default. The files in `models/` are the seeds with the best validation Sharpe (weight seed 6, regime seed 1), as the protocol specified.
 
-| Metric | RL Agent | Baseline | Target | Status |
+How to read it:
+
+* **In-sample, the agents look excellent.** On the years they were trained on they score 1.77 against 1.42 for the rules. That is the kind of number this section used to report, and it disappears on later data.
+* **Training learns something, but not enough.** Trained agents are ahead of untrained networks on the test window (0.55 against 0.50) and behind the rule-based strategy (0.65).
+* **Most of the pipeline's result is not the network.** Untrained networks reach 1.56 on the fit window. The constraint layer, the 50% momentum tilt and the growth-anchor floor produce most of the performance whatever the network outputs.
+* **The test is short.** Three years is about ten rebalances per run. On this window the rule-based strategy alone ranges from 0.22 to 0.99 across start days, so a gap of 0.10 is inside the noise. The result is *no evidence that RL helps*; it is not evidence that RL hurts.
+* **Nothing here beat SPY on risk-adjusted terms in 2024–2026.** The rule-based strategy returned more than SPY (20.9% a year against 17.4%) with more volatility and a deeper drawdown, for a lower Sharpe.
+
+*A check made after the result was known* (not part of the decision). Validation kept very early checkpoints: for five of the eight weight-agent seeds the best validation score was the first checkpoint, about 7,000 steps into 200,000. The agents judged above are therefore barely trained. Scoring later checkpoints of the same runs:
+
+| Weight agent checkpoint | Fit | Validation | Test | Seeds ahead of the rules on test |
 |:---|:---:|:---:|:---:|:---:|
-| Full-Period Sharpe | 0.992 | 0.986 | >0.95 | PASS |
-| CAGR | 21.67% | 22.17% | >=21% | PASS |
-| OOS Sharpe | 1.060 | 0.921 | — | RL wins |
-| Sharpe Decay (IS - OOS) | -0.076 | 0.084 | <0.5 | PASS |
-| Sniper Score | 0.711 | 0.769 | >0.6 | PASS |
+| Chosen on validation (7K to 34K steps) | 1.77 | −0.59 | 0.55 | 1 of 8 |
+| 60K steps | 1.93 | −0.59 | 0.62 | 3 of 8 |
+| 120K steps | 1.98 | −0.61 | 0.65 | 3 of 8 |
+| 200K steps (end of training) | 2.03 | −0.65 | 0.66 | 5 of 8 |
 
-**Key definitions:**
-- **IS (In-Sample):** Performance evaluated on the training period (2010-2023) — measures how well the model fits known historical data.
-- **OOS (Out-of-Sample):** Performance evaluated on data the model has never seen (2024+) — measures generalization to unseen market conditions.
-- **Sharpe Decay (IS − OOS):** The difference between in-sample and out-of-sample Sharpe ratios. A positive value indicates potential overfitting, where the model performs worse on new data than on training data. The RL agent's **negative** decay of −0.076 indicates that the model performed *better* on unseen data than on training data — the strongest possible evidence against overfitting, suggesting the learned policy captures genuinely transferable market patterns rather than memorized historical noise.
+More training makes the agent better in the two rising-market windows and worse in the 2022–2023 falling one. Fully trained, it ties the rule-based strategy on the test window (0.66 against 0.65) and trails it on validation (−0.65 against −0.41). The fully trained regime agent scores 0.63 on test, with 1 of 6 seeds ahead of the rules. Because these comparisons were made after the test results were known, they cannot be claimed as a result. What they show is that the null does not depend on which checkpoint is used: no version beats the rules in both later periods.
 
-**7. New Files**
+*Known limits.*
+
+* One market history. The test window is three years of mostly rising prices.
+* The training environment still differs from the backtest in small ways: it charges spreads but not market impact; after a rebalance is turned down by the turnover gate the backtest tries again the next day, while the environment waits a full cycle; the "current weights" input is the target before the momentum tilt in training and the drifted holdings after it in the backtest; and observations are standardized with running statistics that restart at the beginning of the validation window during training, but run continuously in the backtest. The last one may have biased which checkpoint was kept.
+* The hyperparameters were inherited from the first build and were not tuned under the new protocol.
+
+*To reproduce* (about an hour on a 14-core Apple Silicon Mac with the 14 runs in parallel):
+
+```bash
+python tools/rl_experiment.py snapshot --out runs/data.pkl
+python tools/rl_experiment.py train --agent weight --seed 0 --out runs/weight/seed_0 --snapshot runs/data.pkl
+python tools/rl_experiment.py train --agent regime --seed 0 --timesteps 100000 --out runs/regime/seed_0 --snapshot runs/data.pkl
+python tools/rl_experiment.py evaluate --runs runs --snapshot runs/data.pkl --out runs/results.json
+```
+
+Repeat the two `train` lines for each seed. The raw output of the December 2026 run is in `experiments/rl_retrain_2026-12/`.
+
+**6. Files**
 
 | File | Purpose |
 |:---|:---|
-| `rl_regime_agent.py` | High-level PPO regime agent (MLX) |
-| `rl_weight_agent.py` | Low-level PPO weight agent with training env, constraint layer, and inference |
-| `train_100k.py` | Regime agent training script (100K steps) |
-| `train_weight_agent.py` | Weight agent training script (300K steps) |
-| `eval_oos.py` | Full OOS evaluation: RL vs baseline with Sharpe decay analysis |
-| `eval_checkpoints.py` | Checkpoint sweep to find optimal early-stopping point |
-| `models/rl_regime_ppo/` | Trained regime model weights (best_model.safetensors) |
-| `models/rl_weight_ppo/` | Trained weight model weights + checkpoints |
+| `rl_regime_agent.py` | Regime agent: training environment, PPO trainer, inference (MLX) |
+| `rl_weight_agent.py` | Weight agent: training environment, constraint layer, PPO trainer, inference |
+| `tools/rl_experiment.py` | Snapshot, train and evaluate under the protocol of subsection 5 |
+| `tools/rebalance_phase_study.py` | Rule-based strategy at every rebalance start day |
+| `tests/test_rl_env.py` | Tests for environment timing, period separation and model versions |
+| `models/rl_regime_ppo/`, `models/rl_weight_ppo/` | The validation-chosen models the dashboard loads |
+| `experiments/rl_retrain_2026-12/` | Raw results of the December 2026 run |
+
+The scripts of the first build (`train_100k.py`, `train_weight_agent.py`, `eval_oos.py`, `eval_checkpoints.py`) implemented the old protocol and have been removed.
 
 **X. Challenges & Lessons Learned**
 
-Building the Hierarchical RL system was not a smooth, linear process. The final result — a model that achieves 0.992 Sharpe with negative OOS decay — emerged from a series of failures, dead ends, and hard-won insights. This section documents the key challenges encountered and how they were resolved, as they represent the most instructive parts of the development process.
+This section was first written about the original RL build, and its main conclusion was wrong: it reported a model that "generalizes" on the strength of a number that had been selected, not tested. It is kept, corrected, because the mistake is the most instructive part of the project.
 
-**1. The Overfitting Paradox: More Training = Worse Performance**
+**1. The Model Was Chosen on the Test Period**
 
-The first major discovery was counterintuitive: increasing training from 300K to 500K timesteps made the model *worse*, not better.
+The first build saved checkpoints during training, ran eleven of them through the full backtest, and published the best one (the 50K-step checkpoint). Its Sharpe after 2024-01-01, 1.060, was reported as out-of-sample and, being higher than in-sample, as "the strongest possible evidence against overfitting".
 
-| Training Steps | Training Reward | Full Sharpe | OOS Sharpe | CAGR |
-|:---:|:---:|:---:|:---:|:---:|
-| 300K | +1.23 | 0.814 | 0.486 | 18.32% |
-| 500K | +3.42 | 0.779 | 0.451 | 19.00% |
+Picking the best of eleven by its score on a period, and then reporting that same score, is a selection effect. A period stops being out-of-sample the moment it is used to choose. The honest version of the same idea needs three periods: one to fit, one to choose, and one that is looked at once. That is the protocol of Section IX.5, and under it the result is a null.
 
-The training reward at 500K was nearly 3x higher than at 300K, yet the backtest Sharpe *dropped*. The agent was memorizing historical return sequences — learning "buy SMH on this specific date pattern" rather than generalizable allocation principles. This is a well-known problem in financial RL but one that is rarely discussed honestly in practice.
+**Lesson:** A checkpoint sweep is model selection. Whatever data it is scored on becomes training data.
 
-**Lesson:** In financial RL, training reward is a misleading metric. The only honest evaluation is out-of-sample backtest performance.
+**2. Training Reward Is Not Evidence**
 
-**2. The Regularization Overcorrection**
+In the first build, raising training from 300K to 500K steps tripled the training reward and lowered the backtest Sharpe. The December 2026 runs show the same thing more cleanly. Over 200K steps the weight agent's training reward climbs from about −1.6 to +3.3 while its validation reward falls from about −2.5 to −5.5, in all eight seeds.
 
-The first attempt at fixing overfitting applied all regularization techniques simultaneously at maximum strength:
-- Reward clipping tightened to [-3, +3]
-- Observation noise increased from 0.05 to 0.10
-- Early stopping with patience=5 evaluations
-- Learning rate decay to 20% of initial
+**Lesson:** In financial RL, a rising training reward mostly measures how well the agent has memorized one history.
 
-Result: The run early-stopped at just 60K steps. The **final model at 60K** showed a full-period Sharpe of **0.572** and CAGR of **14.44%** — apparent massive *underfitting*. The run was initially dismissed as a failure.
+**3. One Backtest Is One Draw**
 
-However, the checkpoint saved at 50K steps — just before early stopping triggered — turned out to be the best model across all training configurations (see Lesson 3 below). The aggressive regularization settings were not wrong; the run simply needed to be stopped even earlier. These same settings are now the production configuration described in the Overfitting Prevention section above.
+The strategy rebalances every 79 trading days. Moving the day that cycle starts changes nothing about the strategy, yet on 2024–2026 the rule-based Sharpe ranges from 0.22 to 0.99 across ten start days. The first build compared checkpoints on a single start day and a single training seed, so the differences of a few tenths of Sharpe it relied on were inside that noise.
 
-**Lesson:** A training run that appears to fail can still contain high-quality intermediate checkpoints. Systematic checkpoint evaluation is essential — judging a run solely by its final model can discard the best result.
-
-**3. The Checkpoint Sweep Breakthrough**
-
-The solution came from a systematic approach: save model checkpoints every 30K steps, then evaluate *all* of them on the full backtest. This revealed a clear U-shaped performance curve:
-
-| Checkpoint | Sharpe | OOS Sharpe | Decay |
-|:---|:---:|:---:|:---:|
-| 30K steps | 0.775 | 0.495 | 0.368 |
-| **50K steps** | **0.992** | **1.060** | **-0.076** |
-| 60K steps | 0.978 | 0.831 | 0.191 |
-| 90K steps | 0.793 | 0.577 | 0.283 |
-| 120K steps | 0.822 | 0.617 | 0.264 |
-| 241K steps | 0.914 | 0.620 | 0.378 |
-| 300K (final) | 0.909 | 0.671 | 0.301 |
-
-The optimal model was at **50K steps** — from the aggressive regularization run that was initially dismissed as a failure. The checkpoint saved at 50K before that run early-stopped at 60K turned out to be the best model across all training configurations. Later checkpoints showed monotonically degrading OOS performance despite improving in-sample Sharpe.
-
-**Lesson:** Checkpoint-based model selection is essential for financial RL. The "best" model by training metrics is almost never the best model by generalization metrics. Saving and evaluating multiple snapshots is the only reliable way to find the sweet spot.
+**Lesson:** Report the average and the range over start days and seeds. A single run cannot rank two models.
 
 **4. The "Is the RL Actually Doing Anything?" Question**
 
-After fixing overfitting, a legitimate concern remained: the inference pipeline applies hard constraints, momentum tilting, and growth anchor floors *after* the RL agent's output. Is the agent actually contributing, or is the post-processing doing all the work?
+The inference pipeline applies hard constraints, a momentum tilt and a growth-anchor floor *after* the agent's output. Is the agent contributing, or is the post-processing doing all the work? The first build answered with one comparison against one random-weight run and concluded that the agent added +0.231 Sharpe.
 
-This was answered through ablation testing — replacing the trained model with random (Dirichlet) and equal (1/N) weight generators while keeping everything else identical:
+The December 2026 evaluation used five untrained networks pushed through the same pipeline, at ten start days each. On the years the agents trained on, untrained networks reach a Sharpe of 1.56, against 1.42 for the rule-based optimizer and 1.77 for the trained agents. On the held-out years the order is 0.50 untrained, 0.55 trained, 0.65 rule-based. Most of the pipeline's result does not come from the network.
 
-| Model | Sharpe | OOS Sharpe |
-|:---|:---:|:---:|
-| **Trained RL** | **0.992** | **1.061** |
-| Random + same pipeline | 0.761 | 0.456 |
-| Equal + same pipeline | 0.832 | 0.876 |
-
-The constraint layer alone (random inputs) produces Sharpe 0.761. The RL agent adds +0.231 Sharpe — roughly 23% of total performance is attributable to the learned policy. In OOS, the gap is even larger: +0.605 Sharpe over random.
-
-**Lesson:** Ablation testing is non-negotiable when combining learned models with rule-based post-processing. Without it, you cannot distinguish genuine alpha from well-designed guardrails.
+**Lesson:** Ablation testing is non-negotiable when combining learned models with rule-based post-processing, and the ablation needs the same care as the headline result: several draws, on held-out data.
 
 **5. The Asset Count Mismatch Bug**
 
-A practical engineering bug consumed significant debugging time: the evaluation script (`eval_checkpoints.py`) initially created its own optimizer with `prices.columns` (13 assets including SPY) instead of the 12-asset list the model was trained on. Every checkpoint evaluation crashed with a cryptic shape mismatch error: `"could not broadcast input array from shape (13,) into shape (12,)"`.
+A practical engineering bug consumed significant debugging time: the checkpoint-evaluation script of the first build (since removed) initially created its own optimizer with `prices.columns` (13 assets including SPY) instead of the 12-asset list the model was trained on. Every checkpoint evaluation crashed with a cryptic shape mismatch error: `"could not broadcast input array from shape (13,) into shape (12,)"`.
 
 **Lesson:** In ML pipelines with multiple entry points (training, inference, evaluation), asset universe alignment must be enforced at a single source of truth. The fix was trivial (use `dm.all_tickers` consistently), but finding it required tracing through three different code paths.
 
 **6. The Safety Net Drift Misdiagnosis**
 
-The Streamlit dashboard initially reported "High safety net drift" for the 50K model, suggesting the agent was poorly trained. Investigation revealed the drift metric was measured *after* momentum tilting and growth anchor boosting — intentional post-processing steps that always produce large weight shifts regardless of model quality. Moving the measurement to immediately after the constraint layer (before post-processing) showed the true constraint drift was moderate and healthy.
+The Streamlit dashboard initially reported "High safety net drift" for the model published at the time, suggesting the agent was poorly trained. Investigation revealed the drift metric was measured *after* momentum tilting and growth anchor boosting — intentional post-processing steps that always produce large weight shifts regardless of model quality. Moving the measurement to immediately after the constraint layer (before post-processing) showed the true constraint drift was moderate and healthy.
 
 **Lesson:** Diagnostic metrics must measure what they claim to measure. A monitoring metric that conflates model quality with intentional post-processing creates misleading signals.
 
-**7. Summary of Key Takeaways**
+**7. The Simulator Was Not the Backtest**
+
+Both training environments let weights earn the return of the day they were chosen on. The weight agent was trained on a regime signal from a frozen RL model and on a constant classifier probability, then used with the rule-based regime and the real probability. Its exploration parameter was stored under a name MLX neither trains nor saves. Each of these made training differ from use. They are fixed, and a model trained under the old environment is now refused when it is loaded. Smaller differences remain and are listed in Section IX.5.
+
+**Lesson:** An RL result is only as good as the match between the training simulator and the place the policy is used.
+
+**8. Summary of Key Takeaways**
 
 | Challenge | Root Cause | Resolution |
 |:---|:---|:---|
-| More training = worse results | Agent memorizes historical patterns | Checkpoint sweep + early stopping at 50K |
-| Over-regularization | All techniques at max simultaneously | Calibrate individually; rely on checkpoints |
+| "Out-of-sample" result that was not | Checkpoint chosen by its score on the test period | Fit / validation / test split, decision rule fixed before training |
+| Rising training reward, falling validation | Agent memorizes one history | Judge on held-out data only; the result is a null |
+| Results that change with the start day | One backtest and one seed are single draws | Average over 10 start days and several seeds |
+| "Is RL doing anything?" concern | Constraint layer and momentum tilt are strong by themselves | Compare against several untrained networks on held-out data |
 | Shape mismatch in evaluation | Inconsistent asset universe across scripts | Single source of truth (`dm.all_tickers`) |
 | Misleading safety net metric | Drift measured after post-processing | Measure before momentum tilt/GA floor |
-| "Is RL doing anything?" concern | Constraint layer is strong by itself | Ablation test: RL adds +0.231 Sharpe |
+| Training differed from use | Same-day returns, different regime and probability inputs | Environments corrected and versioned; old models refused |
 
 **XI. Conclusion**
 
-The Alpha Dual Engine v154.6 represents a modern evolution in finance and asset management—shifting from reactive rebalancing to proactive, regime-aware navigation. The addition of Hierarchical Reinforcement Learning extends this foundation with learned, adaptive decision-making that demonstrably generalizes to unseen market conditions. The challenges documented above — and their systematic resolution — underscore that building robust financial RL systems requires not just ML expertise, but disciplined experimentation, honest evaluation, and the willingness to question whether your model is truly contributing.
+The Alpha Dual Engine v154.6 represents a modern evolution in finance and asset management—shifting from reactive rebalancing to proactive, regime-aware navigation. Its Hierarchical Reinforcement Learning extension is an experiment: tested under a protocol fixed in advance, it has not improved on the rules, and it is documented with that result rather than removed. The challenges documented above underscore that building robust financial RL systems requires not just ML expertise, but disciplined experimentation, honest evaluation, and the willingness to question whether your model is truly contributing.
 
 ====================================================================================
 
@@ -1051,6 +1116,8 @@ Each section starts with intuition, builds the derivation, and ends with a concr
 
 This project was built using an AI-Accelerated Workflow. Large Language Models (Claude Opus 4.6, Gemini 3 Pro) were utilized to accelerate syntax generation and boilerplate implementation, allowing the focus to remain on quantitative logic, parameter tuning, and risk management validation.
 
+The December 2026 audit (the backtest corrections in the Corrections section and the RL retraining in Section IX.5) was carried out with Claude Code.
+
 ---
 
 ## **Author's Design Decisions**
@@ -1071,10 +1138,10 @@ The following strategic and architectural decisions were made entirely by the au
 - Every parameter in `StrategyConfig` — all thresholds, lambda coefficients, constraint bounds, and regime logic cutoffs
 
 **RL Training & Debugging:**
-- Reward function design — excess Sharpe ratio over benchmark with a quadratic drawdown penalty, balancing risk-adjusted return maximization against tail-risk control
-- Bypassing the RL regime agent — the trained policy shows 57.1% RISK_REDUCED / 36.2% RISK_ON / 6.8% DEFENSIVE, too cautious compared to the rule-based baseline's 84.2% RISK_ON. Replaced with a rule-based override (SPY > 200-SMA) while retaining the trained Weight Agent
-- Checkpoint selection — systematic evaluation of 11 model checkpoints across the training run, identifying the 50K-step model as optimal based on negative Sharpe decay (OOS Sharpe 1.060 > IS Sharpe 0.985), proving that more training degraded generalization
+- Reward function design — excess return over the benchmark per unit of volatility, with a penalty once drawdown passes 15%, balancing risk-adjusted return maximization against tail-risk control
+- Bypassing the RL regime agent in hierarchical mode — the first trained policy showed 57.1% RISK_REDUCED / 36.2% RISK_ON / 6.8% DEFENSIVE, too cautious compared to the rule-based baseline's 84.2% RISK_ON. Replaced with a rule-based override (SPY > 200-SMA) while retaining the trained Weight Agent
+- Checkpoint selection — systematic evaluation of 11 model checkpoints across the training run, publishing the 50K-step model. (Corrected in December 2026: that comparison was scored on the post-2024 period later reported as out-of-sample. See Section IX.5.)
 - Diagnosing the safety net drift measurement bug — identifying and resolving an error in the drift calculation that caused the defensive regime to trigger incorrectly
 
 **Documented Failures:**
-- Section X of this README documents 5 specific failures encountered during development and the diagnostic process for each. These failures — and the reasoning behind their resolution — represent the iterative engineering judgment that no AI tool can replicate.
+- Section X of this README documents the failures encountered during development and the diagnostic process for each. It was revised after the December 2026 audit (see Development Methodology above), which overturned the first RL result.

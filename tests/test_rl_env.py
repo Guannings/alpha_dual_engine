@@ -136,3 +136,47 @@ def test_trainer_periods_do_not_overlap(synthetic_dm, aligned):
         assert fit_env.valid_dates[-1] <= pd.Timestamp("2017-12-31")
         assert val_env.valid_dates[val_env.rebalance_indices[0]] >= pd.Timestamp("2018-01-01")
         assert fit_env.randomize_phase and not val_env.randomize_phase
+
+
+def _run_backtest(kw, classifier):
+    classifier.set_backtest_context(
+        above_sma=kw["above_sma"], raw_momentum=kw["raw_momentum"],
+        asset_volatilities=kw["asset_volatilities"], information_ratio=kw["information_ratio"],
+        golden_cross=kw["golden_cross"], features=kw["features"], optimizer=kw["optimizer"])
+    engine = ae.BacktestEngine(kw["config"])
+    results = engine.run(
+        kw["prices"], kw["returns"], kw["features"], kw["ml_probs"], kw["sma_200"], kw["above_sma"],
+        kw["raw_momentum"], kw["relative_strength"], kw["asset_volatilities"], kw["information_ratio"],
+        kw["momentum_score"], kw["golden_cross"], kw["log_returns_30d"], kw["rsi_14"],
+        classifier, kw["optimizer"])
+    return engine, results
+
+
+def test_shipped_models_are_current_and_drive_a_backtest(synthetic_dm, aligned):
+    """The files in models/ must load under the current environment version
+    (an outdated file is refused and the app silently falls back to the rules)
+    and must run both RL modes of the app end to end."""
+    for module, directory in ((rlw, rlw.WEIGHT_MODEL_DIR), (rlr, rlr.MODEL_DIR)):
+        with open(os.path.join(directory, "best_model.json")) as f:
+            meta = json.load(f)
+        assert meta["env_version"] == module.ENV_VERSION
+        # fitted on one period, checkpoint chosen on a later one
+        assert meta["fit_end_date"] < meta["validation_end_date"]
+
+    kw = _kwargs(synthetic_dm, aligned)
+    hier = rlw.HierarchicalRLController(config=kw["config"])
+    assert hier.weight_agent.model is not None and hier.regime_agent.model is not None
+    engine, results = _run_backtest(kw, hier)
+    assert len(results) > 250 and np.isfinite(results["Portfolio"]).all()
+    assert len(engine.weights_history) >= 3
+    for entry in engine.weights_history:
+        w = np.array(list(entry["weights"].values()))
+        assert entry["method"] == "hierarchical_rl"
+        assert w.min() >= -1e-9 and w.sum() == pytest.approx(1.0, abs=1e-6)
+
+    kw = _kwargs(synthetic_dm, aligned)
+    regime_agent = rlr.RLRegimeClassifier(config=kw["config"])
+    assert regime_agent.model is not None
+    engine, results = _run_backtest(kw, regime_agent)
+    assert len(results) > 250 and np.isfinite(results["Portfolio"]).all()
+    assert set(results["Regime"]) <= {"RISK_ON", "RISK_REDUCED", "DEFENSIVE"}

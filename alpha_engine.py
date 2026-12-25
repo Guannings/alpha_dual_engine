@@ -1253,7 +1253,8 @@ class BacktestEngine:
             rsi_14: pd.DataFrame,
             classifier: AdaptiveRegimeClassifier,
             optimizer: 'AlphaDominatorOptimizer',
-            lookback_days: int = 252
+            lookback_days: int = 252,
+            start_offset: int = 0
     ) -> pd.DataFrame:
         """Execute backtest with a fixed rebalance schedule and a turnover gate.
 
@@ -1264,6 +1265,10 @@ class BacktestEngine:
              that close (costs charged there) and first earns on t+1.
         Between trades the holdings drift with prices; nothing is rebalanced
         for free.
+
+        start_offset delays the first day, and with it the whole rebalance
+        cycle, by that many trading days. Results depend a lot on where the
+        cycle starts, so honest reporting averages over several offsets.
         """
         logger.info("Starting backtest with fixed rebalance schedule")
 
@@ -1281,7 +1286,7 @@ class BacktestEngine:
                        .intersection(raw_momentum.dropna().index)
                        .intersection(information_ratio.dropna().index))
 
-        start_idx = lookback_days
+        start_idx = lookback_days + max(int(start_offset), 0)
         if start_idx >= len(valid_dates):
             raise ValueError("Insufficient data")
 
